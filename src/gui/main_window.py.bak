@@ -1,0 +1,367 @@
+#src/gui/main_window.py
+import os
+import sys
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import datetime
+
+# Add parent directory to path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src.config_manager import ConfigManager
+from src.database_logger import DatabaseLogger
+from src.detector import YoloDetectionSystem
+from src.gpio_handler import GPIOHandler
+from src.gui.camera_frame import CameraFrame
+from src.gui.statistics_frame import StatisticsFrame
+from src.gui.inspection_history_frame import InspectionHistoryFrame
+from src.gui.config_editor import ConfigEditor
+
+class MainWindow(ttk.Frame):
+    """Main application window with modular components"""
+    
+    def __init__(self, parent, config_manager=None):
+        super().__init__(parent, padding=10)
+        self.parent = parent
+        self.pack(fill="both", expand=True)
+        
+        if config_manager is None:
+            self.config_manager = ConfigManager()
+        else:
+            self.config_manager = config_manager
+        
+        # Initialize database logger
+        self.db_logger = DatabaseLogger(self.config_manager)
+        
+        # Create menu
+        self.create_menu()
+        
+        # Create notebook for tabs
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True)
+        
+        # Create tabs
+        self.detection_tab = ttk.Frame(self.notebook, padding=5)
+        self.statistics_tab = ttk.Frame(self.notebook, padding=5)
+        self.history_tab = ttk.Frame(self.notebook, padding=5)
+        self.config_tab = ttk.Frame(self.notebook, padding=5)
+        
+        self.notebook.add(self.detection_tab, text="Detection")
+        self.notebook.add(self.statistics_tab, text="Statistics")
+        self.notebook.add(self.history_tab, text="History")
+        self.notebook.add(self.config_tab, text="Configuration")
+        
+        # Status bar
+        self.status_var = tk.StringVar(value="Ready")
+        status_bar = ttk.Label(self, textvariable=self.status_var, relief="sunken", anchor="w")
+        status_bar.pack(fill="x", side="bottom", pady=5)
+        
+        # Initialize detection system
+        self.detector = YoloDetectionSystem(self.config_manager, self.db_logger)
+
+        # Enable image capture and set capture directory
+        capture_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "captures")
+        os.makedirs(capture_dir, exist_ok=True)
+        self.detector.enable_image_capture(capture_dir)
+
+        # Initialize GPIO handler for Raspberry Pi
+        self.gpio = GPIOHandler(callback=self.trigger_inspection, debug=False)  # Set debug=False in production
+        self.gpio.initialize()
+        
+        # Set up tabs
+        self.setup_detection_tab()
+        self.setup_statistics_tab()
+        self.setup_history_tab()
+        self.setup_config_tab()
+        
+        # Start detection and GPIO monitoring
+        self.camera_frame.start()
+        self.gpio.start_monitoring()
+        
+        # Handle window close
+        self.parent.protocol("WM_DELETE_WINDOW", self.on_close)
+    
+    def create_menu(self):
+        """Create application menu"""
+        menubar = tk.Menu(self.parent)
+        self.parent.config(menu=menubar)
+        
+        # File menu
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="File", menu=file_menu)
+        file_menu.add_command(label="Import Configuration", command=self.import_config)
+        file_menu.add_command(label="Export Configuration", command=self.export_config)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self.on_close)
+        
+        # View menu
+        view_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="View", menu=view_menu)
+        view_menu.add_command(label="Detection", command=lambda: self.notebook.select(0))
+        view_menu.add_command(label="Statistics", command=lambda: self.notebook.select(1))
+        view_menu.add_command(label="History", command=lambda: self.notebook.select(2))
+        view_menu.add_command(label="Configuration", command=lambda: self.notebook.select(3))
+        
+        # Tools menu
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Tools", menu=tools_menu)
+        tools_menu.add_command(label="Backup Database", command=self.backup_database)
+        tools_menu.add_command(label="Export Statistics", command=self.export_statistics)
+        tools_menu.add_command(label="Toggle GPIO Debug Mode", command=self.toggle_gpio_debug)
+        
+        # Help menu
+        help_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Help", menu=help_menu)
+        help_menu.add_command(label="About", command=self.show_about)
+    
+    def setup_detection_tab(self):
+        """Set up detection tab"""
+        # Create camera frame
+        self.camera_frame = CameraFrame(self.detection_tab, self.detector)
+        self.camera_frame.pack(fill="both", expand=True)
+    
+    def setup_statistics_tab(self):
+        """Set up statistics tab"""
+        # Create statistics frame
+        self.stats_frame = StatisticsFrame(self.statistics_tab, self.db_logger)
+        self.stats_frame.pack(fill="both", expand=True)
+    
+    def setup_history_tab(self):
+        """Set up inspection history tab"""
+        # Create history frame
+        self.history_frame = InspectionHistoryFrame(self.history_tab, self.db_logger)
+        self.history_frame.pack(fill="both", expand=True)
+    
+    def setup_config_tab(self):
+        """Set up configuration tab"""
+        # Create configuration editor
+        self.config_editor = ConfigEditor(self.config_tab, self.config_manager)
+        self.config_editor.pack(fill="both", expand=True)
+    
+    def trigger_inspection(self):
+        """Callback for GPIO trigger - uses barcode-first inspection method"""
+        try:
+            # Make sure we're on the detection tab
+            self.notebook.select(0)
+            
+            # Set status
+            self.status_var.set("Starting barcode scan...")
+            self.gpio.set_status('busy', True)
+            
+            # Run barcode-first inspection in a separate thread to avoid blocking GPIO
+            import threading
+            
+            def run_inspection():
+                try:
+                    # Use the barcode-first method
+                    processed_frame, detection_results, success = self.detector.process_frame_barcode_first(
+                        input_frame=None,  # Let it capture its own frames
+                        barcode_timeout=10,
+                        progress_callback=None  # No GUI progress for GPIO trigger
+                    )
+                    
+                    # Schedule UI updates on main thread
+                    if success:
+                        self.after(100, lambda: self.complete_gpio_inspection_success(detection_results))
+                    else:
+                        self.after(100, lambda: self.complete_gpio_inspection_failure(detection_results))
+                        
+                except Exception as e:
+                    self.after(100, lambda: self.complete_gpio_inspection_error(e))
+            
+            # Start inspection thread
+            threading.Thread(target=run_inspection, daemon=True).start()
+            
+        except Exception as e:
+            self.status_var.set(f"Error: {e}")
+            self.gpio.set_status('busy', False)
+            print(f"Error triggering inspection: {e}")
+    
+    def complete_gpio_inspection_success(self, detection_results):
+        """Complete successful GPIO-triggered inspection"""
+        try:
+            # Update status based on results
+            color_valid = detection_results['color_valid'] if detection_results['project_color'] is not None else True
+            overall_valid = detection_results['is_valid'] and color_valid
+            
+            if overall_valid:
+                self.gpio.signal_pass(duration=1.0)
+                self.status_var.set(f"Inspection PASSED - Barcode: {detection_results['barcode']}")
+            else:
+                self.gpio.signal_fail(duration=1.0)
+                self.status_var.set(f"Inspection FAILED - Barcode: {detection_results['barcode']}")
+            
+            # Reset busy status
+            self.gpio.set_status('busy', False)
+            
+            # Update the latest results for the camera frame
+            self.camera_frame.latest_detection_results = detection_results
+            
+        except Exception as e:
+            print(f"Error completing GPIO inspection: {e}")
+            self.gpio.set_status('busy', False)
+            self.status_var.set(f"Error: {e}")
+    
+    def complete_gpio_inspection_failure(self, detection_results):
+        """Complete failed GPIO-triggered inspection (barcode not found)"""
+        try:
+            # Signal failure
+            self.gpio.signal_fail(duration=2.0)  # Longer duration for barcode failure
+            self.status_var.set("Inspection FAILED - No barcode detected within timeout")
+            
+            # Reset busy status
+            self.gpio.set_status('busy', False)
+            
+            # Log system event
+            self.db_logger.log_system_event("GPIO_BARCODE_FAIL", "GPIO triggered inspection failed due to barcode timeout")
+            
+        except Exception as e:
+            print(f"Error handling GPIO inspection failure: {e}")
+            self.gpio.set_status('busy', False)
+            self.status_var.set(f"Error: {e}")
+    
+    def complete_gpio_inspection_error(self, error):
+        """Complete GPIO-triggered inspection with error"""
+        try:
+            # Signal failure
+            self.gpio.signal_fail(duration=1.0)
+            self.status_var.set(f"Inspection ERROR: {error}")
+            
+            # Reset busy status
+            self.gpio.set_status('busy', False)
+            
+            # Log system event
+            self.db_logger.log_system_event("GPIO_INSPECTION_ERROR", f"GPIO triggered inspection error: {error}")
+            
+        except Exception as e:
+            print(f"Error handling GPIO inspection error: {e}")
+            self.gpio.set_status('busy', False)
+            self.status_var.set(f"Error: {e}")
+    
+    def trigger_inference(self):
+        """Legacy callback for backward compatibility"""
+        # For backward compatibility, this still exists but now calls the new inspection method
+        self.trigger_inspection()
+    
+    def import_config(self):
+        """Import configuration from file"""
+        path = filedialog.askopenfilename(
+            title="Import Configuration",
+            filetypes=[("JSON Files", "*.json"), ("All Files", "*.*")]
+        )
+        if path:
+            result = self.config_manager.import_config(path)
+            if result:
+                messagebox.showinfo("Success", "Configuration imported successfully.")
+                # Restart detection system with new config
+                self.restart_detection()
+            else:
+                messagebox.showerror("Error", "Failed to import configuration.")
+    
+    def export_config(self):
+        """Export configuration to file"""
+        path = filedialog.asksaveasfilename(
+            title="Export Configuration",
+            filetypes=[("JSON Files", "*.json"), ("All Files", "*.*")],
+            defaultextension=".json"
+        )
+        if path:
+            result = self.config_manager.export_config(path)
+            if result:
+                messagebox.showinfo("Success", "Configuration exported successfully.")
+            else:
+                messagebox.showerror("Error", "Failed to export configuration.")
+    
+    def backup_database(self):
+        """Perform manual database backup"""
+        try:
+            result = self.db_logger._backup_database()
+            messagebox.showinfo("Success", "Database backed up successfully.")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to backup database: {e}")
+    
+    def export_statistics(self):
+        """Export statistics data"""
+        # Forward to statistics frame export method
+        self.notebook.select(1)  # Switch to statistics tab
+        self.stats_frame.export_data()
+    
+    def toggle_gpio_debug(self):
+        """Toggle GPIO debug mode"""
+        self.gpio.debug_mode = not self.gpio.debug_mode
+        status = "enabled" if self.gpio.debug_mode else "disabled"
+        self.status_var.set(f"GPIO debug mode {status}")
+        messagebox.showinfo("GPIO Debug Mode", f"GPIO debug mode is now {status}")
+    
+    def show_about(self):
+        """Show about dialog"""
+        about_text = "Automation Inspection System\n\n"
+        about_text += "A computer vision system for component inspection\n"
+        about_text += "Version 2.0.0 - Barcode First Edition\n\n"
+        about_text += "New Features:\n"
+        about_text += "• Barcode-first inspection sequence\n"
+        about_text += "• 10-second barcode timeout with progress\n"
+        about_text += "• Enhanced error handling\n"
+        about_text += "• Improved GPIO integration\n\n"
+        about_text += "© 2025 All rights reserved."
+        
+        messagebox.showinfo("About", about_text)
+    
+    def restart_detection(self):
+        """Restart detection system with updated configuration"""
+        try:
+            # Stop camera feed
+            self.camera_frame.stop()
+            
+            # Clean up old detector
+            self.detector.cleanup()
+            
+            # Create new detector
+            self.detector = YoloDetectionSystem(self.config_manager, self.db_logger)
+            
+            # Update camera frame
+            self.camera_frame.detector = self.detector
+            
+            # Restart camera feed
+            self.camera_frame.start()
+            
+            self.status_var.set("Detection system restarted with new configuration")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to restart detection system: {e}")
+            self.status_var.set(f"Error: {e}")
+    
+    def on_close(self):
+        """Handle window close event"""
+        try:
+            # Stop camera feed
+            self.camera_frame.stop()
+            
+            # Clean up resources
+            self.detector.cleanup()
+            
+            # Stop GPIO monitoring and cleanup
+            self.gpio.cleanup()
+            
+            # Clean up history frame resources
+            if hasattr(self, 'history_frame'):
+                self.history_frame.on_close()
+            
+            # Log shutdown
+            self.db_logger.log_system_event("SHUTDOWN", "Application closed by user")
+            
+            # Destroy window
+            self.parent.destroy()
+        except Exception as e:
+            print(f"Error during shutdown: {e}")
+            self.parent.destroy()
+
+
+if __name__ == "__main__":
+    # For testing the module directly
+    root = tk.Tk()
+    root.title("Automation Inspection System - Barcode First Edition")
+    root.geometry("1024x768")
+    
+    app = MainWindow(root)
+    
+    root.mainloop()

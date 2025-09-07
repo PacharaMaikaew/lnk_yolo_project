@@ -1,0 +1,117 @@
+# src/decoders/datamatrix_decoder.py
+import sys
+import os
+from typing import List
+import numpy as np
+import cv2
+from pylibdmtx import pylibdmtx
+
+# --- IMPORTANT: Adjust sys.path for direct execution ---
+# This block allows the script to be run directly for testing purposes
+# while maintaining the correct import structure for when it's part of a package.
+if __name__ == '__main__':
+    # Get the directory of the current script (src/decoders)
+    current_script_dir = os.path.dirname(os.path.abspath(__file__))
+    # Go up two levels to reach the project root directory
+    # project_root/src/decoders/datamatrix_decoder.py
+    #               ^ go up to src
+    #            ^ go up to project_root
+    project_root = os.path.abspath(os.path.join(current_script_dir, '..', '..'))
+    # Add the project root to sys.path if it's not already there
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+# --- END IMPORTANT BLOCK ---
+
+# Now, use absolute imports for all your internal modules
+# This makes your imports consistent whether the module is run directly
+# or imported as part of a larger package.
+from src.decoders.interface import ICodeDecoder, DecodeResult
+
+
+class DataMatrixDecoder(ICodeDecoder):
+    """
+    Decoder for DataMatrix codes using pylibdmtx.
+
+    Implements ICodeDecoder.decode to extract all DataMatrix symbols
+    from an image and return structured DecodeResult instances.
+    """
+
+    def __init__(self, timeout_ms: int = 300):
+        """
+        Args:
+            timeout_ms: Maximum time in milliseconds to spend decoding.
+        """
+        self.timeout_ms = timeout_ms
+
+    def decode(self, image: np.ndarray) -> List[DecodeResult]:
+        """
+        Decode all DataMatrix codes in the provided image.
+
+        Args:
+            image: A NumPy array representing the image (BGR color or grayscale).
+
+        Returns:
+            A list of DecodeResult objects. If none found, returns an empty list.
+        """
+        # Ensure grayscale
+        if image.ndim == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = image
+
+        # Decode with pylibdmtx
+        decoded = pylibdmtx.decode(gray, timeout=self.timeout_ms)
+        results: List[DecodeResult] = []
+
+        for obj in decoded:
+            # Extract bounding box
+            box = obj.rect
+            rect = (box.left, box.top, box.width, box.height)
+            # Decode data bytes to string
+            data = obj.data.decode('utf-8', errors='replace')
+            results.append(DecodeResult(data=data, rect=rect, symbology='DataMatrix'))
+
+        return results
+
+
+__all__ = ['DataMatrixDecoder']
+
+if __name__ == '__main__':
+    # This part runs only when the script is executed directly
+    print("Running DataMatrixDecoder directly for testing...")
+    from PIL import Image
+
+    decoder = DataMatrixDecoder(5000)
+
+    # Define the image path relative to the project root
+    # Adjust this path if 'mock.jpg' is in a different location relative to your 'src' folder
+    # Assuming project_root/src/cameras/mock.jpg
+    image_path_relative_to_root = os.path.join('src', 'cameras', 'mock.jpg')
+    img_path = os.path.join(project_root, image_path_relative_to_root)
+
+    print(f"Attempting to load image from: {img_path}") # Debugging print
+
+    try:
+        if not os.path.exists(img_path):
+            raise FileNotFoundError(f"Image file does not exist at: {img_path}")
+
+        img = Image.open(img_path)
+        img_array = np.array(img)
+        print("Image loaded successfully.")
+
+        if img_array is not None and img_array.size > 0:
+            results = decoder.decode(img_array)
+            if results:
+                print("\nDataMatrix codes found:")
+                for res in results:
+                    print(f"  Data: {res.data}, Rect: {res.rect}, Symbology: {res.symbology}")
+            else:
+                print("No DataMatrix codes found in the image.")
+        else:
+            print("Loaded image is empty or invalid.")
+
+    except FileNotFoundError as e:
+        print(f"Error: {e}")
+        print("Please ensure 'mock.jpg' exists at the specified path relative to your project root.")
+    except Exception as e:
+        print(f"An unexpected error occurred during image processing or decoding: {e}")
