@@ -41,11 +41,49 @@ class CameraFrame(ttk.Frame):
         self.use_manual_scanner = tk.BooleanVar(value=False)
         self.selected_serial_port = tk.StringVar(value="")
 
-        # Switch mode dual PCB
+        # Auto-configure mode variables (from config.json)
         self.use_dual_pcb_mode = tk.BooleanVar(value=False)
+        self.use_dual_serial_mode = tk.BooleanVar(value=False)
+        self.current_project_name = None
+        self.current_project_config = None
+
+        # ✅ ADD MISSING VARIABLE: Project name display variable
+        self.project_name_var = tk.StringVar(value="No Project Selected")
+
+        # ✅ ADD MISSING: Mode description label
+        self.mode_description = None  # Will be created in setup_ui
 
         # Create PCB cropper instance
         self.pcb_cropper = PCBCropper(detector=self.detector)
+
+        # ✅ ADD: Automatic migration of single PCB projects
+        try:
+            migration_result = self.detector.config_manager.migrate_single_pcb_projects_to_dual_structure()
+            if migration_result:
+                self.logger.info("Successfully migrated single PCB projects to dual structure")
+        except Exception as e:
+            self.logger.warning(f"Could not perform project migration: {e}")
+
+         # ✅ Initialize PCB cropper with coordinates from config
+        try:
+            default_coords = self.detector.config_manager.get_pcb_coordinates()
+            for pcb_name, coords in default_coords.items():
+                self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, coords)
+            self.logger.info(f"Initialized PCB cropper with coordinates: {default_coords}")
+        except Exception as e:
+            self.logger.warning(f"Could not initialize PCB cropper coordinates: {e}")
+
+    # ✅ ADD: Try to load a default project if available
+        try:
+            projects = self.detector.config_manager.get_all_projects()
+            if projects:
+                # Use first available project as default
+                default_project_name = list(projects.keys())[0]
+                default_project_config = projects[default_project_name]
+                self.auto_configure_processing_mode(default_project_name, default_project_config)
+                self.logger.info(f"Auto-loaded default project: {default_project_name}")
+        except Exception as e:
+            self.logger.warning(f"Could not load default project: {e}")
 
         # Create horizontal paned window for side-by-side layout
         self.paned_window = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
@@ -104,6 +142,7 @@ class CameraFrame(ttk.Frame):
         self.barcode_popup = None
         self.barcode_scan_cancelled = False
 
+
     def _create_control_sections(self):
         """Create control sections with scanner mode selection"""
         # Top row - Scanner mode selection
@@ -139,34 +178,22 @@ class CameraFrame(ttk.Frame):
         self.connection_status = ttk.Label(scanner_frame, text="Ready", foreground="blue")
         self.connection_status.pack(side="right", padx=5)
 
-        # Processing Mode frame
-        processing_frame = ttk.LabelFrame(self.control_frame, text="Processing Mode (Manual Scanner Only)", padding=5)
-        processing_frame.pack(fill="x", pady=(5, 5))
+        
+        # ✅ NEW: Project Status frame (auto-configured based on project)
+        project_frame = ttk.LabelFrame(self.control_frame, text="Project Configuration (Auto)", padding=5)
+        project_frame.pack(fill="x", pady=(5, 5))
 
-        # Dual PCB mode checkbox
-        self.dual_pcb_chk = ttk.Checkbutton(
-            processing_frame, 
-            text="Enable Dual PCB Processing", 
-            variable=self.use_dual_pcb_mode,
-            command=self._on_processing_mode_change
-        )
-        self.dual_pcb_chk.pack(side="left", padx=5)
+        # Project name display
+        self.project_name_var = tk.StringVar(value="No project selected")
+        ttk.Label(project_frame, text="Project:").pack(side="left", padx=5)
+        project_label = ttk.Label(project_frame, textvariable=self.project_name_var, 
+                                font=('', 10, 'bold'), foreground="blue")
+        project_label.pack(side="left", padx=5)
 
-        # NEW: Dual Serial Mode checkbox (replace button)
-        self.use_dual_serial_mode = tk.BooleanVar(value=False)
-        self.dual_serial_chk = ttk.Checkbutton(
-            processing_frame, 
-            text="Enable Dual Serial Mode", 
-            variable=self.use_dual_serial_mode,
-            command=self._on_dual_serial_mode_change,
-            state="enabled"  # Initially enabled
-        )
-        self.dual_serial_chk.pack(side="left", padx=15)
-
-        # Mode description label
+        # Mode description label (auto-updated based on project config)
         self.mode_description = ttk.Label(
-            processing_frame, 
-            text="Standard single image processing", 
+            project_frame, 
+            text="Select a project in Configuration tab to auto-configure modes", 
             font=('', 9, 'italic'), 
             foreground="gray"
         )
@@ -202,6 +229,117 @@ class CameraFrame(ttk.Frame):
         # Initialize serial ports and UI state
         self._refresh_serial_ports()
         self._on_scanner_mode_change()
+
+    def auto_configure_processing_mode(self, project_name, project_config):
+        """Auto-configure processing mode based on project configuration"""
+        try:
+            self.current_project_name = project_name
+            self.current_project_config = project_config
+            
+            # ✅ SAFE UPDATE: Only update if widget exists
+            if hasattr(self, 'project_name_var'):
+                self.project_name_var.set(project_name)
+            else:
+                self.logger.warning("project_name_var not initialized yet")
+            
+            # Get PCB configuration from project
+            pcb1_enabled = project_config.get('pcb1_enabled', True)
+            pcb2_enabled = project_config.get('pcb2_enabled', True)
+            dual_pcb = project_config.get('dual_pcb', False)
+            dual_serial_support = project_config.get('dual_serial_support', False)
+            customer = project_config.get('customer', 'AXC')
+            
+            # ✅ FORCE dual_pcb=true for single PCB projects
+            if (pcb1_enabled and not pcb2_enabled) or (not pcb1_enabled and pcb2_enabled):
+                if not dual_pcb:
+                    self.logger.warning(f"Project {project_name} is single PCB but dual_pcb=false. Auto-correcting...")
+                    dual_pcb = True
+                    dual_serial_support = False
+                    
+                    # Update the project config
+                    project_config['dual_pcb'] = True
+                    project_config['dual_serial_support'] = False
+                    self.detector.config_manager.update_project_full(project_name, project_config)
+            
+            # Auto-configure modes based on project settings
+            self.use_dual_pcb_mode.set(dual_pcb)
+            self.use_dual_serial_mode.set(dual_serial_support)
+            
+            # ✅ UPDATE PCB CROPPER WITH PROJECT COORDINATES
+            pcb_coordinates = project_config.get('pcb_coordinates', {})
+            if pcb_coordinates:
+                for pcb_name, coords in pcb_coordinates.items():
+                    if isinstance(coords, list) and len(coords) == 4:
+                        self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, tuple(coords))
+                        self.logger.info(f"Set {pcb_name} coordinates to {coords} from project {project_name}")
+            
+            # Update mode description if method exists
+            if hasattr(self, '_update_mode_description_from_project'):
+                self._update_mode_description_from_project(project_config)
+            
+            self.logger.info(f"Auto-configured modes for project {project_name}: "
+                        f"dual_pcb={dual_pcb}, dual_serial={dual_serial_support}, "
+                        f"pcb1_enabled={pcb1_enabled}, pcb2_enabled={pcb2_enabled}")
+            
+        except Exception as e:
+            self.logger.error(f"Error auto-configuring processing mode: {e}")
+            import traceback
+            self.logger.error(f"Full traceback: {traceback.format_exc()}")    
+
+    def _update_mode_description_from_project(self, project_config):
+        """Update the mode description based on project configuration"""
+        try:
+            pcb1_enabled = project_config.get('pcb1_enabled', True)
+            pcb2_enabled = project_config.get('pcb2_enabled', True)
+            dual_pcb = project_config.get('dual_pcb', False)
+            dual_serial_support = project_config.get('dual_serial_support', False)
+            customer = project_config.get('customer', 'AXC')
+            
+            if dual_serial_support and pcb1_enabled and pcb2_enabled:
+                description = f"Dual Serial Mode ({customer}): Scan 2 barcodes, inspect both PCBs"
+                color = "blue"
+            elif dual_pcb and pcb1_enabled and pcb2_enabled:
+                description = f"Dual PCB Mode ({customer}): Inspect both PCB1 and PCB2 with same barcode"
+                color = "green"
+            elif dual_pcb and pcb1_enabled and not pcb2_enabled:
+                description = f"PCB1 Only Mode ({customer}): Inspect PCB1 area only"
+                color = "orange"
+            elif dual_pcb and not pcb1_enabled and pcb2_enabled:
+                description = f"PCB2 Only Mode ({customer}): Inspect PCB2 area only"
+                color = "orange"
+            else:
+                description = f"Standard Mode ({customer}): Single image processing"
+                color = "gray"
+            
+            self.mode_description.config(text=description, foreground=color)
+            
+        except Exception as e:
+            self.logger.error(f"Error updating mode description: {e}")
+            self.mode_description.config(text="Error loading project configuration", foreground="red")
+
+    def validate_and_update_pcb_coordinates(self, project_name=None):
+        """Validate and update PCB coordinates for the current project"""
+        try:
+            if project_name is None:
+                project_name = self.current_project_name
+            
+            if project_name:
+                # Get coordinates from config for this project
+                pcb_coordinates = self.detector.config_manager.get_pcb_coordinates(project_name)
+                
+                # Update PCB cropper
+                for pcb_name, coords in pcb_coordinates.items():
+                    self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, coords)
+                
+                self.logger.info(f"Updated PCB coordinates for project {project_name}: {pcb_coordinates}")
+                return True
+            else:
+                self.logger.warning("No project name available for coordinate validation")
+                return False
+                
+        except Exception as e:
+            self.logger.error(f"Error validating PCB coordinates: {e}")
+            return False    
 
     def _on_processing_mode_change(self):
         """Handle processing mode change"""
@@ -246,24 +384,12 @@ class CameraFrame(ttk.Frame):
         self.refresh_btn.config(state=state)
         self.test_btn.config(state=state)
         
-        # Enable/disable dual PCB mode checkbox (only for manual scanner)
-        self.dual_pcb_chk.config(state="normal" if manual_mode else "disabled")
-        
-        # Enable/disable dual serial checkbox (only for manual scanner)
-        if hasattr(self, 'dual_serial_chk'):
-            self.dual_serial_chk.config(state="normal" if manual_mode else "disabled")
-        
-        # Reset modes if switching to camera mode
-        if not manual_mode:
-            self.use_dual_pcb_mode.set(False)
-            self.use_dual_serial_mode.set(False)
-            self._update_mode_description()
-        
         # Update instruction text
         if manual_mode:
             self.connection_status.config(text="Manual mode selected", foreground="blue")
         else:
             self.connection_status.config(text="Camera mode selected", foreground="blue")
+
 
     def _refresh_serial_ports(self):
         """Refresh available serial ports"""
@@ -440,29 +566,27 @@ class CameraFrame(ttk.Frame):
         try:
             while not self.stop_event.is_set():
                 if not self.paused:
-                    # Get raw frame without processing
+                    # Capture frame
                     frame_full = self.detector.picam2.capture_array()
+                    frame = cv2.resize(frame_full, self.detector.resize_shape)
                     
-                    # Resize frame
-                    resize_shape = self.detector.resize_shape
-                    frame = cv2.resize(frame_full, resize_shape)
+                    # Store latest frames
+                    self.latest_raw_frame = frame
+                    self.latest_frame_full = frame_full  # Add this line
                     
-                    # Convert to RGB for Tkinter
-                    frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
+                    # Convert for display
+                    if frame.shape[2] == 4:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
                     frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     
-                    # Store the latest frame for inference
-                    self.latest_raw_frame = frame
-                    self.latest_frame_full = frame_full
-
-                    # Put in queue for main thread to display
+                    # Put in queue for display
                     self.queue.put((frame_rgb, None))
                 
                 # Sleep to control frame rate
                 time.sleep(0.03)  # ~30 FPS
         except Exception as e:
             self.logger.error(f"Error in camera feed thread: {e}")
-    
+        
     def check_queue(self):
         """Check queue for new frames"""
         try:
@@ -673,15 +797,17 @@ class CameraFrame(ttk.Frame):
 
     def update_barcode_progress(self, progress_percent):
         """Update barcode scanning progress"""
-        if self.barcode_popup and hasattr(self, 'barcode_progress'):
-            self.barcode_progress['value'] = progress_percent
-            
-            # Update popup
-            if self.barcode_popup:
-                try:
-                    self.barcode_popup.update()
-                except:
-                    pass
+        try:
+            if self.barcode_popup and hasattr(self, 'barcode_progress'):
+                # Check if widget still exists
+                if self.barcode_progress.winfo_exists():
+                    self.barcode_progress['value'] = progress_percent
+                    
+                    # Update popup
+                    if self.barcode_popup.winfo_exists():
+                        self.barcode_popup.update()
+        except Exception as e:
+            self.logger.error(f"Error updating barcode progress: {e}")
 
     def show_barcode_failure_popup(self):
         """Show popup when barcode scanning fails"""
@@ -1062,6 +1188,40 @@ class CameraFrame(ttk.Frame):
             
         except Exception as e:
             messagebox.showerror("Inspection Error", f"Error starting dual serial inspection: {e}")
+
+    def log_individual_pcb_results(self, detection_results, image_path):
+        """Log separate database records for each PCB in dual inspection"""
+        
+        pcb_results = detection_results.get('pcb_results', {})
+        pcb_mapping = detection_results.get('pcb_mapping', {})
+        
+        for pcb_name in ['pcb1', 'pcb2']:
+            if pcb_name in pcb_results and pcb_name in pcb_mapping:
+                pcb_result = pcb_results[pcb_name]
+                pcb_info = pcb_mapping[pcb_name]
+                
+                # Create component counts in expected format
+                component_counts = {}
+                for component, count in pcb_result.get('detected_counts', {}).items():
+                    component_counts[component] = {
+                        'expected': 1,  # Each PCB expects 1 of each wire color
+                        'actual': count
+                    }
+                
+                # Log individual inspection
+                self.detector.db_logger.log_inspection(
+                    barcode=pcb_info.get('barcode'),
+                    project=pcb_info.get('project', 'LNK Wire Detection Project'),
+                    valid=pcb_result.get('order_valid', False),
+                    color_name=None,
+                    color_valid=True,
+                    component_counts=component_counts,
+                    hsv_values={},
+                    image_path=f"{image_path}_{pcb_name}" if image_path else None,
+                    notes=f"Dual inspection - {pcb_name.upper()}"
+                )
+                
+                self.logger.info(f"Logged individual result for {pcb_name}: {pcb_info.get('barcode')}")
     
     def scan_single_barcode_for_pcb(self, pcb_name):
         """Scan a single barcode for specified PCB"""
@@ -1151,58 +1311,35 @@ class CameraFrame(ttk.Frame):
             raise e
 
     def process_dual_pcb_with_serial_mapping(self, full_image, scan_results):
-        """Process dual PCB inspection with serial mapping"""
+        """Process dual PCB inspection with serial mapping using PCBCropper"""
         try:
-            # Create combined project info with serial mapping
-            combined_project_config = {
-                'customer': 'Dual_Serial',
-                'type': 'dual_serial_detection',
-                'dual_pcb': True,
-                'pcb_mapping': {
-                    'pcb1': {
-                        'barcode': scan_results['pcb1_barcode'],
-                        'project': scan_results['pcb1_project'],
-                        'config': scan_results['pcb1_config']
-                    },
-                    'pcb2': {
-                        'barcode': scan_results['pcb2_barcode'],
-                        'project': scan_results['pcb2_project'],
-                        'config': scan_results['pcb2_config']
-                    }
-                }
+            # Update PCB cropper coordinates if we have project info
+            if scan_results.get('pcb1_config') and scan_results['pcb1_config'].get('pcb_coordinates'):
+                pcb_coords = scan_results['pcb1_config']['pcb_coordinates']
+                for pcb_name, coords in pcb_coords.items():
+                    if isinstance(coords, list) and len(coords) == 4:
+                        self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, tuple(coords))
+            
+            # Extract both PCB areas using PCB cropper
+            pcb_areas = self.pcb_cropper.extract_dual_pcb_areas(full_image, crop_only=False)
+            
+            # Create scan results structure for detector
+            processed_scan_results = {
+                'pcb1_barcode': scan_results['pcb1_barcode'],
+                'pcb2_barcode': scan_results['pcb2_barcode'],
+                'pcb1_project': scan_results['pcb1_project'],
+                'pcb2_project': scan_results['pcb2_project'],
+                'pcb1_config': scan_results['pcb1_config'],
+                'pcb2_config': scan_results['pcb2_config'],
+                'scan_mode': 'dual_serial',
+                'pcb_areas': pcb_areas  # Add the cropped areas
             }
             
-            # Determine primary customer type from PCB1 or use most common
-            primary_customer = 'AXC'  # default
-            if scan_results['pcb1_config']:
-                primary_customer = scan_results['pcb1_config'].get('customer', 'AXC')
+            # Use detector's dual PCB processing
+            processed_frame, detection_results = self.detector.process_dual_pcb_with_serial_mapping(
+                full_image, processed_scan_results
+            )
             
-            combined_project_config['primary_customer'] = primary_customer
-            
-            # Use the appropriate detection method based on customer
-            if primary_customer == 'LNK':
-                # LNK wire detection with serial mapping
-                # เปลี่ยนจาก:
-                # processed_frame, detection_results = self.detector.process_dual_pcb_wire_detection_with_mapping(
-                #     full_image, scan_results, combined_project_config
-                # )
-                
-                # เป็น:
-                processed_frame, detection_results = self.detector.process_dual_pcb_with_serial_mapping(
-                    full_image, scan_results
-                )
-            else:
-                # Standard dual PCB detection with serial mapping
-                # เปลี่ยนจาก:
-                # processed_frame, detection_results = self.detector.process_dual_pcb_standard_detection_with_mapping(
-                #     full_image, scan_results, combined_project_config
-                # )
-                
-                # เป็น:
-                processed_frame, detection_results = self.detector.process_dual_pcb_with_serial_mapping(
-                    full_image, scan_results
-                )
-            ฆ
             return processed_frame, detection_results
             
         except Exception as e:
@@ -1227,9 +1364,9 @@ class CameraFrame(ttk.Frame):
             image_path = self.detector.save_inspection_image(processed_frame, detection_results, self.latest_frame_full)
             self.last_image_path = image_path
             
-            # Log to database
-            if self.detector.db_logger:
-                self.detector.log_inspection_result(detection_results, image_path)
+            # ✅ ADD THE NEW METHOD CALL HERE
+            # Log individual PCB results to database
+            self.log_individual_pcb_results(detection_results, image_path)
             
             # Show dual serial results popup
             self.show_dual_serial_result_popup(detection_results, image_path)
@@ -1267,292 +1404,523 @@ class CameraFrame(ttk.Frame):
 
 # Update the show_dual_serial_result_popup method to remove header and summary sections
 
-    def show_dual_serial_result_popup(self, results, image_path=None):
-        """Show popup with dual serial inspection results - simplified without header and summary"""
-        if not results:
-            self.logger.error("No results to display")
-            return
-        
-        # Get overall result
-        overall_valid = results.get('is_valid', False)
-        customer = results.get('customer', 'Dual_Serial')
-        detection_method = results.get('detection_method', 'dual_serial_detection')
-        
-        # Create popup window (smaller since we removed sections)
-        popup = tk.Toplevel(self)
-        popup.title(f"Inspection Result")
-        popup.geometry("640x420")  # Reduced height
-        popup.resizable(True, True)
-        
-        # Center in screen
-        popup.update_idletasks()
-        screen_width = popup.winfo_screenwidth()
-        screen_height = popup.winfo_screenheight()
-        x = (screen_width - popup.winfo_width()) // 2
-        y = (screen_height - popup.winfo_height()) // 2
-        popup.geometry(f"+{x}+{y}")
-        
-        # Create main frame with scrollable area
-        main_frame = ttk.Frame(popup)
-        main_frame.pack(fill='both', expand=True, padx=10, pady=10)
-        
-        # Canvas and scrollbar for scrollable content
-        canvas = tk.Canvas(main_frame)
-        scrollbar = ttk.Scrollbar(main_frame, orient="vertical", command=canvas.yview)
-        scrollable_frame = ttk.Frame(canvas)
-        
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        
-        # Pack canvas and scrollbar
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        
-        # PCB Details Frame - Start directly with individual PCB results
-        pcb_details_frame = ttk.LabelFrame(scrollable_frame, text="Individual PCB Results", padding=15)
-        pcb_details_frame.pack(fill='both', expand=True, pady=(0, 15))
-        
-        # Get PCB mapping and results
-        pcb_mapping = results.get('pcb_mapping', {})
-        pcb_results = results.get('pcb_results', {})
-        
-        # Create side-by-side PCB frames
-        for i, pcb_name in enumerate(['pcb1', 'pcb2']):
-            pcb_data = pcb_mapping.get(pcb_name, {})
-            pcb_result = pcb_results.get(pcb_name)
+    def show_dual_serial_result_popup(self, detection_results, image_path=None):
+        """Show dual serial inspection results - Combined single page view"""
+        try:
+            # Check if this is wire detection
+            is_wire_detection = 'wire_validation_summary' in detection_results
+            customer = detection_results.get('customer', 'AXC')
             
-            # Create main PCB frame
-            pcb_main_frame = ttk.LabelFrame(pcb_details_frame, text=f"{pcb_name.upper()} Details", padding=10)
-            pcb_main_frame.grid(row=0, column=i, padx=10, pady=5, sticky='nsew')
+            # Create the popup window
+            popup = tk.Toplevel(self)
+            popup.title(f"Dual PCB Inspection Results - {customer}")
+            popup.geometry("1200x800")
+            popup.resizable(True, True)
+            popup.transient(self.parent)
+            popup.grab_set()
             
-            if pcb_result and pcb_data:
-                # === PCB HEADER INFO ===
-                header_info_frame = ttk.Frame(pcb_main_frame)
-                header_info_frame.pack(fill='x', pady=(0, 10))
+            # Center the popup
+            popup.update_idletasks()
+            screen_width = popup.winfo_screenwidth()
+            screen_height = popup.winfo_screenheight()
+            x = (screen_width - popup.winfo_width()) // 2
+            y = (screen_height - popup.winfo_height()) // 2
+            popup.geometry(f"+{x}+{y}")
+            
+            # Main frame with padding
+            main_frame = ttk.Frame(popup, padding=20)
+            main_frame.pack(fill='both', expand=True)
+            
+            # ===== HEADER SECTION =====
+            header_frame = tk.Frame(main_frame)
+            header_frame.pack(fill='x', pady=(0, 20))
+            
+            # Overall status
+            is_valid = detection_results.get('is_valid', False)
+            status_color = "green" if is_valid else "red"
+            status_bg = "#e6ffe6" if is_valid else "#ffe6e6"
+            status_text = "PASS" if is_valid else "FAIL"
+            
+            # Status banner
+            status_banner = tk.Frame(header_frame, bg=status_bg, relief='raised', bd=2)
+            status_banner.pack(fill='x', pady=(0, 10))
+            
+            tk.Label(status_banner, text=f"OVERALL STATUS: {status_text}", 
+                    font=('Arial', 18, 'bold'), fg=status_color, bg=status_bg).pack(pady=15)
+            
+            # General Information Section
+            info_frame = ttk.LabelFrame(header_frame, text="Inspection Information", padding=10)
+            info_frame.pack(fill='x', pady=(10, 0))
+            
+            # Create 2x3 grid for information
+            info_data = [
+                ("Time:", format_iso_datetime(detection_results.get('timestamp', ''))),
+                ("Project:", detection_results.get('project', 'Unknown')),
+                ("Customer:", customer),
+                ("Detection Method:", detection_results.get('detection_method', 'Unknown')),
+                ("Processing Mode:", "Wire Detection" if is_wire_detection else "Component Detection"),
+                ("PCBs Processed:", str(detection_results.get('pcb_areas_processed', 0)))
+            ]
+            
+            for i, (label, value) in enumerate(info_data):
+                row = i // 3
+                col = (i % 3) * 2
                 
-                # PCB Serial (prominent display)
-                serial_frame = tk.Frame(header_info_frame, bg="#f8f9fa", relief='raised', bd=1)
-                serial_frame.pack(fill='x', pady=(0, 5))
+                ttk.Label(info_frame, text=label, font=('Arial', 10, 'bold')).grid(
+                    row=row, column=col, sticky='w', padx=(5, 10), pady=5)
+                ttk.Label(info_frame, text=value, font=('Arial', 10)).grid(
+                    row=row, column=col+1, sticky='w', padx=(0, 20), pady=5)
+            
+            # Configure grid weights
+            for i in range(6):
+                info_frame.grid_columnconfigure(i, weight=1)
+            
+            # ===== PCB RESULTS SECTION =====
+            pcb_container = ttk.Frame(main_frame)
+            pcb_container.pack(fill='both', expand=True, pady=(20, 0))
+            
+            # Get PCB results
+            pcb_results = detection_results.get('pcb_results', {})
+            pcb_mapping = detection_results.get('pcb_mapping', {})
+            
+            # Create side-by-side PCB frames
+            pcb1_frame = ttk.LabelFrame(pcb_container, text="PCB1 Results", padding=15)
+            pcb1_frame.pack(side='left', fill='both', expand=True, padx=(0, 10))
+            
+            pcb2_frame = ttk.LabelFrame(pcb_container, text="PCB2 Results", padding=15)
+            pcb2_frame.pack(side='right', fill='both', expand=True, padx=(10, 0))
+            
+            # Process each PCB
+            for pcb_name, frame in [('pcb1', pcb1_frame), ('pcb2', pcb2_frame)]:
+                pcb_result = pcb_results.get(pcb_name, {})
+                pcb_info = pcb_mapping.get(pcb_name, {})
                 
-                tk.Label(serial_frame, text="Serial Number:", font=('', 9, 'bold'), 
-                        bg="#f8f9fa").pack(anchor='w', padx=5, pady=2)
+                # PCB Header with status
+                pcb_header = tk.Frame(frame)
+                pcb_header.pack(fill='x', pady=(0, 15))
                 
-                serial_text = pcb_data.get('barcode', 'Unknown')
-                # Truncate long serials for display
-                if len(serial_text) > 30:
-                    display_serial = serial_text[:27] + "..."
+                # Check if marked as NG
+                is_marked_ng = pcb_result.get('marked_as_ng', False)
+                
+                if is_marked_ng:
+                    pcb_status = "NOT INSPECTED"
+                    pcb_color = "red"
+                    pcb_bg = "#ffe6e6"
                 else:
-                    display_serial = serial_text
+                    pcb_valid = pcb_result.get('order_valid', pcb_result.get('is_valid', False))
+                    pcb_status = "PASS" if pcb_valid else "FAIL"
+                    pcb_color = "green" if pcb_valid else "red"
+                    pcb_bg = "#e6ffe6" if pcb_valid else "#ffe6e6"
                 
-                tk.Label(serial_frame, text=display_serial, font=('Courier', 10, 'bold'), 
-                        bg="#f8f9fa", fg="blue").pack(anchor='w', padx=5, pady=2)
+                status_frame = tk.Frame(pcb_header, bg=pcb_bg, relief='ridge', bd=2)
+                status_frame.pack(fill='x')
                 
-                # === PCB BASIC INFO ===
-                info_frame = ttk.LabelFrame(pcb_main_frame, text="PCB Information", padding=5)
-                info_frame.pack(fill='x', pady=(0, 10))
+                tk.Label(status_frame, text=f"{pcb_name.upper()}: {pcb_status}", 
+                        font=('Arial', 14, 'bold'), fg=pcb_color, bg=pcb_bg).pack(pady=8)
                 
-                # Get correct project and customer info
-                pcb_project = pcb_data.get('project', 'Unknown')
-                pcb_customer = pcb_data.get('config', {}).get('customer', 'Unknown')
+                # PCB Information
+                pcb_info_frame = ttk.LabelFrame(frame, text="PCB Information", padding=10)
+                pcb_info_frame.pack(fill='x', pady=(0, 15))
                 
-                # If still unknown, try to derive from barcode or use defaults
-                if pcb_project == 'Unknown' or pcb_customer == 'Unknown':
-                    barcode = pcb_data.get('barcode', '')
-                    if 'LNK' in barcode.upper():
-                        pcb_project = "LNK Wire Detection Project" if pcb_project == 'Unknown' else pcb_project
-                        pcb_customer = "LNK" if pcb_customer == 'Unknown' else pcb_customer
-                    elif 'AXC' in barcode.upper() or any(char.isdigit() for char in barcode):
-                        pcb_project = "AXC Component Detection" if pcb_project == 'Unknown' else pcb_project
-                        pcb_customer = "AXC" if pcb_customer == 'Unknown' else pcb_customer
-                
-                pcb_info = [
-                    ("Scan Time:", format_iso_datetime(pcb_result.get('timestamp', results['timestamp']))),
-                    ("Project:", pcb_project),
-                    ("Customer:", pcb_customer),
+                # PCB specific info
+                pcb_data = [
+                    ("Serial Number:", pcb_info.get('barcode', 'N/A')),
+                    ("Project:", pcb_info.get('project', 'N/A')),
+                    ("Detection Method:", pcb_result.get('detection_method', 'N/A')),
                     ("Objects Found:", str(pcb_result.get('total_objects', 0)))
                 ]
                 
-                for j, (label, value) in enumerate(pcb_info):
-                    ttk.Label(info_frame, text=label, font=('', 8, 'bold')).grid(
-                        row=j, column=0, sticky='w', padx=3, pady=1)
-                    ttk.Label(info_frame, text=value, font=('', 8)).grid(
-                        row=j, column=1, sticky='w', padx=3, pady=1)
+                for i, (label, value) in enumerate(pcb_data):
+                    ttk.Label(pcb_info_frame, text=label, font=('Arial', 9, 'bold')).grid(
+                        row=i, column=0, sticky='w', padx=5, pady=2)
+                    ttk.Label(pcb_info_frame, text=value, font=('Arial', 9)).grid(
+                        row=i, column=1, sticky='w', padx=(10, 5), pady=2)
                 
-                info_frame.grid_columnconfigure(1, weight=1)
+                # PCB Image
+                image_frame = ttk.LabelFrame(frame, text="PCB Image", padding=10)
+                image_frame.pack(fill='x', pady=(0, 15))
                 
-                # === PCB STATUS ===
-                status_frame = ttk.Frame(pcb_main_frame)
-                status_frame.pack(fill='x', pady=(0, 10))
-                
-                # Determine PCB status based on detection method
-                if detection_method == 'dual_serial_wire_detection':
-                    pcb_valid = pcb_result.get('order_valid', False)
-                    status_text = "PASS" if pcb_valid else "FAIL"
-                    status_color = "green" if pcb_valid else "red"
-                    status_bg = "#e6ffe6" if pcb_valid else "#ffe6e6"
+                if not is_marked_ng:
+                    processed_image = pcb_result.get('processed_image')
+                    if processed_image is not None:
+                        try:
+                            # Convert image for display
+                            if len(processed_image.shape) == 3 and processed_image.shape[2] == 3:
+                                rgb_image = cv2.cvtColor(processed_image, cv2.COLOR_BGR2RGB)
+                            else:
+                                rgb_image = processed_image
+                            
+                            # Resize to fixed size for consistent display
+                            pil_image = Image.fromarray(rgb_image)
+                            pil_image = pil_image.resize((200, 200), Image.Resampling.LANCZOS)
+                            photo = ImageTk.PhotoImage(pil_image)
+                            
+                            image_label = tk.Label(image_frame, image=photo)
+                            image_label.image = photo  # Keep reference
+                            image_label.pack()
+                            
+                            tk.Label(image_frame, text="Size: 200x200", font=('Arial', 8)).pack(pady=(5, 0))
+                            
+                        except Exception as e:
+                            tk.Label(image_frame, text=f"Image Error: {str(e)}", 
+                                    fg="red", font=('Arial', 10)).pack(pady=20)
+                    else:
+                        tk.Label(image_frame, text="No image available", 
+                                fg="gray", font=('Arial', 10)).pack(pady=20)
                 else:
-                    object_count = pcb_result.get('total_objects', 0)
-                    pcb_valid = object_count > 0
-                    status_text = "PASS" if pcb_valid else "FAIL"
-                    status_color = "green" if pcb_valid else "red"
-                    status_bg = "#e6ffe6" if pcb_valid else "#ffe6e6"
-                
-                status_label_frame = tk.Frame(status_frame, bg=status_bg, relief='raised', bd=2)
-                status_label_frame.pack(fill='x')
-                
-                tk.Label(status_label_frame, text=f"PCB Status: {status_text}", 
-                        font=('Arial', 11, 'bold'), fg=status_color, bg=status_bg).pack(pady=5)
-                
-                # === PCB IMAGE ===
-                image_frame = ttk.LabelFrame(pcb_main_frame, text="PCB Image", padding=5)
-                image_frame.pack(fill='x', pady=(0, 10))
-                
-                # Try to display PCB image
-                pcb_image = None
-                if 'processed_image' in pcb_result and pcb_result['processed_image'] is not None:
-                    pcb_image = pcb_result['processed_image']
-                elif 'original_crop' in pcb_result and pcb_result['original_crop'] is not None:
-                    pcb_image = pcb_result['original_crop']
-                elif 'resized_crop' in pcb_result and pcb_result['resized_crop'] is not None:
-                    pcb_image = pcb_result['resized_crop']
-                
-                if pcb_image is not None:
-                    try:
-                        # Convert image for display
-                        if len(pcb_image.shape) == 3 and pcb_image.shape[2] == 3:
-                            img_rgb = cv2.cvtColor(pcb_image, cv2.COLOR_BGR2RGB)
-                        else:
-                            img_rgb = pcb_image
-                        
-                        # Resize for display (maintain aspect ratio, max 180x120)
-                        h, w = img_rgb.shape[:2]
-                        max_w, max_h = 180, 120
-                        if h > max_h or w > max_w:
-                            ratio = min(max_w / w, max_h / h)
-                            new_w = int(w * ratio)
-                            new_h = int(h * ratio)
-                            img_resized = cv2.resize(img_rgb, (new_w, new_h))
-                        else:
-                            img_resized = img_rgb
-                        
-                        # Convert to PIL and display
-                        pil_image = Image.fromarray(img_resized)
-                        photo = ImageTk.PhotoImage(pil_image)
-                        
-                        img_label = tk.Label(image_frame, image=photo)
-                        img_label.image = photo  # Keep reference
-                        img_label.pack()
-                        
-                        # Add image info
-                        img_info = f"Size: {pcb_image.shape[1]}x{pcb_image.shape[0]}"
-                        ttk.Label(image_frame, text=img_info, font=('', 7), foreground="gray").pack()
-                        
-                    except Exception as e:
-                        self.logger.error(f"Error displaying {pcb_name} image: {e}")
-                        error_label = tk.Label(image_frame, text="Image error", fg="red", font=('', 8))
-                        error_label.pack()
-                else:
-                    no_image_label = tk.Label(image_frame, text="No image available", fg="gray", font=('', 8))
-                    no_image_label.pack()
-                
-                # === COMPONENT COUNTS ===
-                counts_frame = ttk.LabelFrame(pcb_main_frame, text="Component Counts", padding=5)
-                counts_frame.pack(fill='both', expand=True)
-                
-                detected_counts = pcb_result.get('detected_counts', {})
-                
-                if detected_counts:
-                    # Create treeview for better display of components
-                    tree_frame = ttk.Frame(counts_frame)
-                    tree_frame.pack(fill='both', expand=True)
+                    # Show NG placeholder
+                    ng_label = tk.Label(image_frame, text="NOT INSPECTED", 
+                                    font=('Arial', 14, 'bold'), fg="red")
+                    ng_label.pack(pady=30)
                     
-                    # Component treeview
-                    tree = ttk.Treeview(tree_frame, columns=('count',), show='tree headings', height=6)
-                    tree.heading('#0', text='Component', anchor='w')
-                    tree.heading('count', text='Count', anchor='center')
-                    tree.column('#0', width=120, anchor='w')
-                    tree.column('count', width=50, anchor='center')
+                    tk.Label(image_frame, text=pcb_result.get('ng_reason', 'PCB not selected'), 
+                            font=('Arial', 9), fg="gray").pack()
+                
+                # Detection Results
+                if not is_marked_ng:
+                    results_frame = ttk.LabelFrame(frame, text="Detection Results", padding=10)
+                    results_frame.pack(fill='both', expand=True)
                     
-                    # Add components to tree
-                    for component, count in detected_counts.items():
-                        # Use friendly names for components
-                        if component in class_to_pn:
-                            display_name = class_to_pn[component]
-                            tree.insert('', 'end', text=display_name, values=(count,))
-                        else:
-                            tree.insert('', 'end', text=component.title(), values=(count,))
-                    
-                    tree.pack(fill='both', expand=True)
-                    
-                    # Add scrollbar for tree
-                    tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
-                    tree_scroll.pack(side="right", fill="y")
-                    tree.configure(yscrollcommand=tree_scroll.set)
-                    
-                    # Summary info
-                    total_components = sum(detected_counts.values())
-                    summary_text = f"Total: {total_components} components"
-                    ttk.Label(counts_frame, text=summary_text, font=('', 8, 'italic'), 
-                            foreground="blue").pack(pady=(5, 0))
-                    
-                    # Show wire sequence validation if wire detection
-                    if detection_method == 'dual_serial_wire_detection':
+                    if is_wire_detection:
+                        # Wire detection results
+                        detected_counts = pcb_result.get('detected_counts', {})
                         wire_validation = pcb_result.get('wire_validation', {})
+                        
+                        # Wire colors
+                        wire_colors = ['Red', 'Yellow', 'Grey', 'Purple']
+                        for i, color in enumerate(wire_colors):
+                            count = detected_counts.get(color, 0)
+                            ttk.Label(results_frame, text=f"{color}:", font=('Arial', 9)).grid(
+                                row=i, column=0, sticky='w', padx=5, pady=2)
+                            
+                            count_color = "green" if count > 0 else "red"
+                            count_label = tk.Label(results_frame, text=str(count), 
+                                                font=('Arial', 9), fg=count_color)
+                            count_label.grid(row=i, column=1, sticky='w', padx=5, pady=2)
+                        
+                        # Wire sequence validation
+                        ttk.Separator(results_frame, orient='horizontal').grid(
+                            row=len(wire_colors), column=0, columnspan=2, sticky='ew', pady=(10, 5))
+                        
+                        sequence_row = len(wire_colors) + 1
+                        ttk.Label(results_frame, text="Sequence:", font=('Arial', 9, 'bold')).grid(
+                            row=sequence_row, column=0, sticky='w', padx=5, pady=2)
+                        
                         sequence_correct = wire_validation.get('sequence_correct', False)
-                        sequence_text = f"Wire Sequence: {'OK' if sequence_correct else 'NG'}"
+                        sequence_text = "OK" if sequence_correct else "NG"
                         sequence_color = "green" if sequence_correct else "red"
-                        ttk.Label(counts_frame, text=sequence_text, font=('', 8, 'bold'), 
-                                foreground=sequence_color).pack(pady=(2, 0))
+                        
+                        tk.Label(results_frame, text=sequence_text, font=('Arial', 9, 'bold'), 
+                                fg=sequence_color).grid(row=sequence_row, column=1, sticky='w', padx=5, pady=2)
+                        
+                    else:
+                        # Component detection results
+                        detected_counts = pcb_result.get('detected_counts', {})
+                        
+                        row = 0
+                        for component, count in detected_counts.items():
+                            ttk.Label(results_frame, text=f"{component}:", font=('Arial', 9)).grid(
+                                row=row, column=0, sticky='w', padx=5, pady=2)
+                            
+                            count_color = "green" if count > 0 else "red"
+                            count_label = tk.Label(results_frame, text=str(count), 
+                                                font=('Arial', 9), fg=count_color)
+                            count_label.grid(row=row, column=1, sticky='w', padx=5, pady=2)
+                            row += 1
+                else:
+                    # Empty results for NG PCB
+                    results_frame = ttk.LabelFrame(frame, text="Detection Results", padding=10)
+                    results_frame.pack(fill='both', expand=True)
                     
-                else:
-                    ttk.Label(counts_frame, text="No components detected", 
-                            foreground="gray").pack(pady=10)
-                
+                    tk.Label(results_frame, text="No results available", 
+                            font=('Arial', 10), fg="gray").pack(pady=20)
+            
+            # ===== BOTTOM BUTTONS =====
+            button_frame = ttk.Frame(main_frame)
+            button_frame.pack(fill='x', pady=(20, 0))
+            
+            # Save Results button
+            ttk.Button(button_frame, text="Save Results", 
+                    command=lambda: self._save_inspection_results(detection_results)).pack(side='left', padx=5)
+            
+            # View Full Image button
+            if image_path:
+                ttk.Button(button_frame, text="View Full Image", 
+                        command=lambda: self._view_full_inspection_image(image_path)).pack(side='left', padx=5)
+            
+            # Export Report button
+            ttk.Button(button_frame, text="Export Report", 
+                    command=lambda: self._export_inspection_report(detection_results)).pack(side='left', padx=5)
+            
+            # Close button
+            ttk.Button(button_frame, text="Close", 
+                    command=popup.destroy).pack(side='right', padx=5)
+            
+            # Store reference
+            self.last_result_popup = popup
+            
+            # Focus on popup
+            popup.focus_set()
+            
+        except Exception as e:
+            self.logger.error(f"Error showing dual serial result popup: {e}")
+            import traceback
+            self.logger.error(f"Full traceback: {traceback.format_exc()}")
+            messagebox.showerror("Error", f"Error displaying results: {e}")
+
+    def _save_inspection_results(self, detection_results):
+        """Save inspection results to file"""
+        try:
+            timestamp = get_timestamp_str()
+            filename = f"inspection_results_{timestamp}.json"
+            
+            # Create results directory if it doesn't exist
+            results_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+            ensure_dir(results_dir)
+            
+            filepath = os.path.join(results_dir, filename)
+            
+            # Save results as JSON
+            import json
+            with open(filepath, 'w') as f:
+                # Convert numpy arrays to lists for JSON serialization
+                serializable_results = self._make_serializable(detection_results.copy())
+                json.dump(serializable_results, f, indent=2)
+            
+            messagebox.showinfo("Save Results", f"Results saved to:\n{filepath}")
+            
+        except Exception as e:
+            self.logger.error(f"Error saving inspection results: {e}")
+            messagebox.showerror("Error", f"Failed to save results: {e}")   
+
+    def _view_full_inspection_image(self, image_path):
+        """View the full inspection image"""
+        try:
+            if image_path and os.path.exists(image_path):
+                open_file(image_path)
             else:
-                # PCB processing failed or no data
-                error_frame = ttk.Frame(pcb_main_frame)
-                error_frame.pack(fill='both', expand=True, padx=20, pady=20)
+                messagebox.showwarning("Image Not Found", "Inspection image not available")
+        except Exception as e:
+            self.logger.error(f"Error viewing inspection image: {e}")
+            messagebox.showerror("Error", f"Failed to open image: {e}")
+
+    def _export_inspection_report(self, detection_results):
+        """Export inspection report as text file"""
+        try:
+            timestamp = get_timestamp_str()
+            filename = f"inspection_report_{timestamp}.txt"
+            
+            # Create results directory if it doesn't exist
+            results_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+            ensure_dir(results_dir)
+            
+            filepath = os.path.join(results_dir, filename)
+            
+            # Generate report content
+            report_content = self._generate_inspection_report(detection_results)
+            
+            # Save report
+            with open(filepath, 'w') as f:
+                f.write(report_content)
+            
+            messagebox.showinfo("Export Report", f"Report exported to:\n{filepath}")
+            
+            # Ask if user wants to open the report
+            if messagebox.askyesno("Open Report", "Would you like to open the report file?"):
+                open_file(filepath)
+            
+        except Exception as e:
+            self.logger.error(f"Error exporting inspection report: {e}")
+            messagebox.showerror("Error", f"Failed to export report: {e}")
+
+    def _generate_inspection_report(self, detection_results):
+        """Generate text report content"""
+        try:
+            report_lines = []
+            report_lines.append("=" * 60)
+            report_lines.append("DUAL PCB INSPECTION REPORT")
+            report_lines.append("=" * 60)
+            report_lines.append("")
+            
+            # General Information
+            report_lines.append("GENERAL INFORMATION:")
+            report_lines.append("-" * 30)
+            report_lines.append(f"Time: {format_iso_datetime(detection_results.get('timestamp', ''))}")
+            report_lines.append(f"Project: {detection_results.get('project', 'Unknown')}")
+            report_lines.append(f"Customer: {detection_results.get('customer', 'Unknown')}")
+            report_lines.append(f"Detection Method: {detection_results.get('detection_method', 'Unknown')}")
+            report_lines.append(f"Overall Status: {'PASS' if detection_results.get('is_valid', False) else 'FAIL'}")
+            report_lines.append("")
+            
+            # PCB Results
+            pcb_results = detection_results.get('pcb_results', {})
+            pcb_mapping = detection_results.get('pcb_mapping', {})
+            
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_result = pcb_results.get(pcb_name, {})
+                pcb_info = pcb_mapping.get(pcb_name, {})
                 
-                error_label = tk.Label(error_frame, text=f"{pcb_name.upper()}\nProcessing Failed", 
-                                    fg="red", font=('Arial', 14, 'bold'))
-                error_label.pack(pady=20)
+                report_lines.append(f"{pcb_name.upper()} RESULTS:")
+                report_lines.append("-" * 30)
                 
-                if not pcb_data:
-                    ttk.Label(error_frame, text="No serial barcode data available").pack()
+                # PCB Info
+                report_lines.append(f"Serial Number: {pcb_info.get('barcode', 'N/A')}")
+                report_lines.append(f"Project: {pcb_info.get('project', 'N/A')}")
+                
+                # Check if marked as NG
+                if pcb_result.get('marked_as_ng', False):
+                    report_lines.append("Status: NOT INSPECTED")
+                    report_lines.append(f"Reason: {pcb_result.get('ng_reason', 'PCB not selected')}")
                 else:
-                    ttk.Label(error_frame, text="Detection processing failed").pack()
+                    pcb_valid = pcb_result.get('order_valid', pcb_result.get('is_valid', False))
+                    report_lines.append(f"Status: {'PASS' if pcb_valid else 'FAIL'}")
+                    report_lines.append(f"Objects Found: {pcb_result.get('total_objects', 0)}")
+                    
+                    # Detection counts
+                    detected_counts = pcb_result.get('detected_counts', {})
+                    if detected_counts:
+                        report_lines.append("Detection Counts:")
+                        for item, count in detected_counts.items():
+                            report_lines.append(f"  {item}: {count}")
+                    
+                    # Wire validation if applicable
+                    wire_validation = pcb_result.get('wire_validation', {})
+                    if wire_validation:
+                        sequence_correct = wire_validation.get('sequence_correct', False)
+                        report_lines.append(f"Wire Sequence: {'OK' if sequence_correct else 'NG'}")
+                
+                report_lines.append("")
+            
+            # Summary
+            report_lines.append("INSPECTION SUMMARY:")
+            report_lines.append("-" * 30)
+            report_lines.append(f"Total PCBs Processed: {detection_results.get('pcb_areas_processed', 0)}")
+            report_lines.append(f"Total Objects Detected: {detection_results.get('total_objects_detected', 0)}")
+            
+            if 'wire_validation_summary' in detection_results:
+                wire_summary = detection_results['wire_validation_summary']
+                report_lines.append(f"PCB1 Wire Valid: {wire_summary.get('pcb1_valid', False)}")
+                report_lines.append(f"PCB2 Wire Valid: {wire_summary.get('pcb2_valid', False)}")
+                report_lines.append(f"Both PCBs Valid: {wire_summary.get('both_valid', False)}")
+            
+            report_lines.append("")
+            report_lines.append("=" * 60)
+            report_lines.append("End of Report")
+            report_lines.append("=" * 60)
+            
+            return "\n".join(report_lines)
+            
+        except Exception as e:
+            self.logger.error(f"Error generating inspection report: {e}")
+            return f"Error generating report: {e}"
+
+    def _make_serializable(self, obj):
+        """Convert numpy arrays and other non-serializable objects to serializable format"""
+        import numpy as np
         
-        # Configure PCB details grid
-        pcb_details_frame.grid_columnconfigure(0, weight=1)
-        pcb_details_frame.grid_columnconfigure(1, weight=1)
+        if isinstance(obj, dict):
+            return {key: self._make_serializable(value) for key, value in obj.items()}
+        elif isinstance(obj, list):
+            return [self._make_serializable(item) for item in obj]
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        elif hasattr(obj, 'tolist'):  # Handle other numpy types
+            return obj.tolist()
+        else:
+            return obj
+
+
+    def _create_wire_detection_results(self, parent_frame, pcb_result, pcb_name):
+        """Create wire detection results display - Fixed padding issue"""
+        # ✅ FIX: Use ttk.LabelFrame with padding
+        wire_frame = ttk.LabelFrame(parent_frame, text=f"{pcb_name.upper()} Wire Detection", padding=10)
+        wire_frame.pack(fill='both', expand=True)
         
-        # === SIMPLIFIED BUTTONS (removed export) ===
-        button_frame = ttk.Frame(scrollable_frame)
-        button_frame.pack(fill='x', pady=(15, 0))
+        # Wire validation info
+        wire_validation = pcb_result.get('wire_validation', {})
+        sequence_correct = wire_validation.get('sequence_correct', False)
+        has_all_colors = wire_validation.get('has_all_colors', False)
         
-        # Close button only
-        close_btn = ttk.Button(button_frame, text="Close", command=popup.destroy, width=15)
-        close_btn.pack(side='right', padx=5)
+        # Status
+        status_text = "PASS" if (sequence_correct and has_all_colors) else "FAIL"
+        status_color = "green" if (sequence_correct and has_all_colors) else "red"
+        tk.Label(wire_frame, text=f"Wire Status: {status_text}", 
+                font=('Arial', 14, 'bold'), fg=status_color).pack(pady=5)
         
-        # View image button (if available)
-        if image_path and os.path.exists(image_path):
-            view_img_btn = ttk.Button(button_frame, text="View Full Image", 
-                                    command=lambda: open_file(image_path), width=15)
-            view_img_btn.pack(side='right', padx=5)
+        # Wire counts - ✅ FIX: Use ttk.LabelFrame with padding
+        counts_frame = ttk.LabelFrame(wire_frame, text="Wire Colors Detected", padding=10)
+        counts_frame.pack(fill='x', pady=10)
         
-        self.last_result_popup = popup
+        # Create table for wire colors
+        headers = ['Wire Color', 'Count']
+        tree = ttk.Treeview(counts_frame, columns=headers, show='headings', height=4)
         
-        # Focus on popup
-        popup.focus_set()
+        for header in headers:
+            tree.heading(header, text=header)
+            tree.column(header, width=120, anchor='center')
         
-        # Make popup modal
-        popup.transient(self)
-        popup.grab_set()
+        # Add wire color data
+        detected_counts = pcb_result.get('detected_counts', {})
+        wire_colors = ['Red', 'Yellow', 'Grey', 'Purple']
+        for color in wire_colors:
+            count = detected_counts.get(color, 0)
+            tree.insert('', 'end', values=(color, count))
+        
+        tree.pack(fill='x')
+        
+        # Validation details - ✅ FIX: Use ttk.LabelFrame with padding
+        validation_frame = ttk.LabelFrame(wire_frame, text="Validation Details", padding=10)
+        validation_frame.pack(fill='x', pady=10)
+        
+        tk.Label(validation_frame, text=f"All Colors Detected: {'✓' if has_all_colors else '✗'}", 
+                fg='green' if has_all_colors else 'red').pack(anchor='w')
+        tk.Label(validation_frame, text=f"Sequence Correct: {'✓' if sequence_correct else '✗'}", 
+                fg='green' if sequence_correct else 'red').pack(anchor='w')
+        tk.Label(validation_frame, text="Required Sequence: Red < Yellow < Grey < Purple", 
+                font=('Arial', 9, 'italic')).pack(anchor='w', pady=5)
+
+
+    def _create_component_detection_results(self, parent_frame, pcb_result, pcb_name):
+        """Create component detection results display - Fixed padding issue"""
+        # ✅ FIX: Use ttk.LabelFrame with padding
+        comp_frame = ttk.LabelFrame(parent_frame, text=f"{pcb_name.upper()} Component Detection", padding=10)
+        comp_frame.pack(fill='both', expand=True)
+        
+        # Status
+        is_valid = pcb_result.get('is_valid', False)
+        status_text = "PASS" if is_valid else "FAIL"
+        status_color = "green" if is_valid else "red"
+        tk.Label(comp_frame, text=f"Component Status: {status_text}", 
+                font=('Arial', 14, 'bold'), fg=status_color).pack(pady=5)
+        
+        # Component counts - ✅ FIX: Use ttk.LabelFrame with padding
+        counts_frame = ttk.LabelFrame(comp_frame, text="Component Counts", padding=10)
+        counts_frame.pack(fill='x', pady=10)
+        
+        # Create table for components
+        headers = ['Component', 'Count']
+        tree = ttk.Treeview(counts_frame, columns=headers, show='headings', height=6)
+        
+        for header in headers:
+            tree.heading(header, text=header)
+            tree.column(header, width=150, anchor='center')
+        
+        # Add component data
+        detected_counts = pcb_result.get('detected_counts', {})
+        for component, count in detected_counts.items():
+            tree.insert('', 'end', values=(component, count))
+        
+        tree.pack(fill='x')
+        
+        # Missing components if any
+        missing_components = pcb_result.get('missing_components', [])
+        if missing_components:
+            # ✅ FIX: Use ttk.LabelFrame with padding
+            missing_frame = ttk.LabelFrame(comp_frame, text="Missing Components", padding=10)
+            missing_frame.pack(fill='x', pady=10)
+            
+            for component in missing_components:
+                tk.Label(missing_frame, text=f"• {component}", fg='red').pack(anchor='w')
 
     def process_dual_pcb_inspection(self, full_image, barcode_data, project, project_config):
         """Process dual PCB inspection using detector methods"""
@@ -1579,7 +1947,7 @@ class CameraFrame(ttk.Frame):
             return full_image, None
 
     def run_inspection_barcode_first(self):
-        """Run inspection with barcode-first approach - now supports dual serial mode"""
+        """Run inspection with barcode-first approach - Updated for single PCB dual mode"""
         try:
             # Close any existing result popup
             if self.last_result_popup:
@@ -1597,24 +1965,121 @@ class CameraFrame(ttk.Frame):
                 messagebox.showwarning("No Serial Port", "Please select a serial port for manual scanner.")
                 return
             
-            # Check if dual serial mode is enabled
-            if self.use_dual_serial_mode.get():
-                # Use dual serial inspection mode
-                self.logger.info("Starting dual serial inspection mode")
+            # ✅ FIX: Get current project inspection mode from config manager
+            if self.current_project_name:
+                # Use current project if available
+                inspection_mode = self.detector.config_manager.get_project_inspection_mode(self.current_project_name)
+            else:
+                # Use default project or auto-detect from current settings
+                inspection_mode = self._get_default_inspection_mode()
+            
+            mode = inspection_mode['mode']
+            
+            self.logger.info(f"Starting inspection in mode: {mode}")
+            self.logger.info(f"Mode description: {inspection_mode['description']}")
+            
+            # ✅ UPDATED ROUTING: Handle new single PCB dual modes
+            if mode == 'dual_pcb_dual_serial':
+                # 2 barcodes, 2 PCBs
+                self.logger.info("Routing to dual serial inspection (2 barcodes, 2 PCBs)")
                 self.run_dual_serial_inspection()
+            elif mode == 'dual_pcb_single_serial':
+                # 1 barcode, 2 PCBs
+                self.logger.info("Routing to dual PCB single serial inspection (1 barcode, 2 PCBs)")
+                self.run_dual_pcb_single_serial_inspection()
+            elif mode in ['pcb1_only_dual', 'pcb2_only_dual']:
+                # ✅ NEW: Single PCB with dual structure
+                self.logger.info(f"Routing to single PCB dual mode ({mode})")
+                self.run_single_pcb_dual_mode_inspection(mode)
+            else:
+                # Standard single PCB mode (legacy)
+                self.logger.info("Routing to standard inspection (legacy)")
+                self.run_standard_inspection()
+                
+        except Exception as e:
+            self.logger.error(f"Error starting inspection: {e}")
+            messagebox.showerror("Inspection Error", f"Error starting inspection: {e}")
+            return None
+        
+    def _get_default_inspection_mode(self):
+        """Get default inspection mode when no project is selected"""
+        try:
+            # Check current UI settings to determine mode
+            dual_pcb = self.use_dual_pcb_mode.get()
+            dual_serial = self.use_dual_serial_mode.get()
+            
+            if dual_serial:
+                mode = "dual_pcb_dual_serial"
+                description = "Dual Serial Mode: Scan 2 barcodes, inspect both PCBs"
+                scan_count = 2
+            elif dual_pcb:
+                mode = "dual_pcb_single_serial"
+                description = "Dual PCB Mode: Inspect both PCB areas with same barcode"
+                scan_count = 1
+            else:
+                mode = "single_pcb"
+                description = "Standard single PCB mode"
+                scan_count = 1
+            
+            return {
+                'mode': mode,
+                'description': description,
+                'scan_count': scan_count,
+                'dual_pcb': dual_pcb,
+                'dual_serial': dual_serial,
+                'pcb1_enabled': True,
+                'pcb2_enabled': True,
+                'customer': 'AXC',
+                'project_name': 'Default'
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error getting default inspection mode: {e}")
+            return {
+                'mode': 'single_pcb',
+                'description': 'Standard single PCB mode (fallback)',
+                'scan_count': 1,
+                'dual_pcb': False,
+                'dual_serial': False,
+                'pcb1_enabled': True,
+                'pcb2_enabled': True,
+                'customer': 'AXC',
+                'project_name': 'Default'
+            }
+        
+    def run_single_pcb_dual_mode_inspection(self, mode):
+        """Run inspection for single PCB in dual mode structure - NEW METHOD"""
+        try:
+            # Close any existing result popup
+            if self.last_result_popup:
+                self.last_result_popup.destroy()
+        except Exception as err:
+            self.logger.error(f'Destroy popup found exception {repr(err)}')
+        
+        try:
+            if self.latest_raw_frame is None:
+                messagebox.showinfo("Inspection", "No frame available for inspection")
                 return
             
-            # Continue with standard inspection mode
-            self.logger.info("Starting standard inspection mode")
+            # Check if manual scanner is selected but no port is chosen
+            if self.use_manual_scanner.get() and not self.selected_serial_port.get():
+                messagebox.showwarning("No Serial Port", "Please select a serial port for manual scanner.")
+                return
+            
+            # Determine which PCB is active
+            active_pcb = 'pcb1' if mode == 'pcb1_only_dual' else 'pcb2'
+            inactive_pcb = 'pcb2' if mode == 'pcb1_only_dual' else 'pcb1'
+            
+            self.logger.info(f"Starting single PCB dual mode inspection: {active_pcb} active, {inactive_pcb} marked as NG")
             
             # Reset cancel flag
             self.barcode_scan_cancelled = False
             
-            # Create and show barcode scanning popup
-            self.barcode_popup = self.create_barcode_scanning_popup()
+            # Create and show specialized barcode scanning popup for single PCB dual mode
+            self.barcode_popup = self.create_single_pcb_dual_scanning_popup(active_pcb, inactive_pcb)
             
             # Create a background task to run barcode scanning and update UI after
-            def run_barcode_scan_task():
+            def run_single_pcb_dual_scan_task():
                 try:
                     # Check if manual scanner is enabled
                     if self.use_manual_scanner.get():
@@ -1622,8 +2087,7 @@ class CameraFrame(ttk.Frame):
                         try:
                             # Update popup to show manual scanner mode
                             if self.barcode_popup and hasattr(self, 'time_remaining_var'):
-                                processing_mode = "Dual PCB Processing" if self.use_dual_pcb_mode.get() else "Standard Processing"
-                                self.after(10, lambda: self.time_remaining_var.set(f"Ready for scanner input... ({processing_mode})"))
+                                self.after(10, lambda: self.time_remaining_var.set(f"Ready for {active_pcb.upper()} scanner input..."))
                             
                             # Configure manual scanner
                             self.detector.manual_scanner.set_serial_config(
@@ -1632,84 +2096,8 @@ class CameraFrame(ttk.Frame):
                                 timeout=0.1
                             )
                             
-                            # Update progress to show we're ready
-                            self.after(10, lambda: self.update_barcode_progress(5))
-                            
-                            # Wait indefinitely for barcode (no timeout)
-                            barcode_data = None
-                            project = None
-                            project_config = None
-                            scan_success = False
-                            
-                            # Pre-open serial connection to reduce latency
-                            try:
-                                import serial
-                                ser = serial.Serial(
-                                    port=self.selected_serial_port.get(),
-                                    baudrate=9600,
-                                    timeout=0.1,
-                                    bytesize=serial.EIGHTBITS,
-                                    parity=serial.PARITY_NONE,
-                                    stopbits=serial.STOPBITS_ONE
-                                )
-                                # Clear any existing data in buffer
-                                ser.reset_input_buffer()
-                                ser.reset_output_buffer()
-                                
-                                self.after(10, lambda: self.update_barcode_display("", "Scanner ready - Please scan now"))
-                                self.after(10, lambda: self.update_barcode_progress(10))
-                                
-                                # Wait indefinitely until barcode is received or cancelled
-                                progress_counter = 10
-                                while not self.barcode_scan_cancelled:
-                                    # Animate progress bar to show activity
-                                    progress_counter += 2
-                                    if progress_counter > 90:
-                                        progress_counter = 10  # Fix: Complete this line
-                                    
-                                    self.after(1, lambda p=progress_counter: self.update_barcode_progress(p))
-                                    
-                                    processing_mode = "Dual PCB" if self.use_dual_pcb_mode.get() else "Standard"
-                                    self.after(1, lambda mode=processing_mode: self.time_remaining_var.set(f"Waiting for scan... ({mode} mode)"))
-                                    
-                                    # Try to read data immediately when available
-                                    if ser.in_waiting > 0:
-                                        try:
-                                            # Read all available data
-                                            raw_data = ser.read(ser.in_waiting)
-                                            if raw_data:
-                                                # Decode the barcode data
-                                                barcode_text = raw_data.decode('utf-8', errors='ignore').strip()
-                                                
-                                                # Remove common scanner suffixes
-                                                barcode_text = barcode_text.replace('\r', '').replace('\n', '').strip()
-                                                
-                                                if barcode_text and len(barcode_text) > 3:
-                                                    barcode_data = barcode_text
-                                                    scan_success = True
-                                                    
-                                                    # Try to get project info
-                                                    try:
-                                                        project_info = self.detector.config_manager.get_project_info(barcode_data)
-                                                        project = project_info.get('project')
-                                                        project_config = project_info
-                                                    except:
-                                                        project = None
-                                                        project_config = None
-                                                    
-                                                    break
-                                        except Exception as read_error:
-                                            self.logger.error(f"Error reading from scanner: {read_error}")
-                                            continue
-                                    
-                                    # Very short sleep
-                                    time.sleep(0.05)
-                                
-                                ser.close()
-                                
-                            except Exception as serial_error:
-                                self.logger.error(f"Serial connection error: {serial_error}")
-                                raise serial_error
+                            # Wait for barcode scan
+                            barcode_data, project, project_config, scan_success = self.detector.manual_scanner.wait_for_barcode_input(30)
                             
                             # Check if scan was cancelled
                             if self.barcode_scan_cancelled:
@@ -1717,49 +2105,32 @@ class CameraFrame(ttk.Frame):
                             
                             if scan_success and barcode_data:
                                 # Show barcode immediately
-                                self.after(1, lambda bd=barcode_data: self.update_barcode_display(bd, "Barcode received!"))
-                                
-                                # Update progress to show processing
-                                self.after(1, lambda: self.update_barcode_progress(100))
+                                self.after(1, lambda bd=barcode_data: self.update_barcode_display(bd, f"{active_pcb.upper()} barcode received!"))
                                 
                                 # Use default project if not found
                                 if not project:
-                                    project = "AXC"
+                                    project = "Default_Project"
                                     project_config = {
                                         "customer": "AXC",
-                                        "description": "Default AXC Project"
+                                        "description": "Default Project"
                                     }
-                                    self.logger.warning(f"Using default project for barcode: {barcode_data}")
                                 
-                                # เลือกโหมด processing ตามการตั้งค่า
-                                if self.use_dual_pcb_mode.get():
-                                    # === DUAL PCB PROCESSING MODE ===
-                                    self.after(1, lambda: self.time_remaining_var.set("Processing dual PCB areas..."))
-                                    
-                                    processed_frame, detection_results = self.process_dual_pcb_inspection(
-                                        self.latest_frame_full,  # ใช้ภาพเต็มขนาด
-                                        barcode_data,
-                                        project,
-                                        project_config
-                                    )
-                                    
-                                    success = detection_results is not None
-                                    
-                                else:
-                                    # === STANDARD PROCESSING MODE ===
-                                    self.after(1, lambda: self.time_remaining_var.set("Processing standard inspection..."))
-                                    
-                                    # Process with manual barcode using the latest frame (โหมดเดิม)
-                                    processed_frame, detection_results = self.detector.process_frame(self.latest_raw_frame)
-                                    
-                                    # Add barcode information to results
-                                    detection_results['barcode'] = barcode_data
-                                    detection_results['project'] = project
-                                    detection_results['project_config'] = project_config
-                                    detection_results['barcode_source'] = 'manual_scanner'
-                                    detection_results['detection_method'] = 'standard_processing'
-                                    
-                                    success = True
+                                # Auto-configure processing mode based on project
+                                self.auto_configure_processing_mode(project, project_config)
+                                
+                                # Process single PCB in dual mode structure
+                                self.after(1, lambda: self.time_remaining_var.set(f"Processing {active_pcb.upper()}, marking {inactive_pcb.upper()} as NG..."))
+                                
+                                processed_frame, detection_results = self.process_single_pcb_dual_mode(
+                                    self.latest_frame_full,
+                                    barcode_data,
+                                    project,
+                                    project_config,
+                                    active_pcb,
+                                    inactive_pcb
+                                )
+                                
+                                success = detection_results is not None
                                     
                             else:
                                 success = False
@@ -1767,15 +2138,12 @@ class CameraFrame(ttk.Frame):
                                     'timestamp': datetime.datetime.now().isoformat(),
                                     'barcode': None,
                                     'barcode_scan_failed': True,
-                                    'error_message': 'Barcode scan was cancelled'
+                                    'error_message': 'Barcode scan failed or timed out'
                                 }
                                 processed_frame = None
                                 
                         except Exception as manual_error:
                             self.logger.error(f"Manual scanner error: {manual_error}")
-                            error_msg = f"Error: {str(manual_error)}"
-                            self.after(1, lambda msg=error_msg: self.update_barcode_display("", msg))
-                            
                             success = False
                             detection_results = {
                                 'timestamp': datetime.datetime.now().isoformat(),
@@ -1786,12 +2154,536 @@ class CameraFrame(ttk.Frame):
                             processed_frame = None
                             
                     else:
-                        # === CAMERA BARCODE MODE (Original with timeout) ===
+                        # === CAMERA BARCODE MODE ===
                         def progress_callback(progress):
                             if not self.barcode_scan_cancelled:
                                 self.after(10, lambda p=progress: self.update_barcode_progress(p))
                         
-                        # Use the original barcode-first method
+                        # Use the camera barcode method
+                        processed_frame, detection_results, success = self.detector.process_frame_barcode_first(
+                            input_frame=None,
+                            barcode_timeout=10,
+                            progress_callback=progress_callback
+                        )
+                    
+                    # Check if scan was cancelled during processing
+                    if self.barcode_scan_cancelled:
+                        return
+                    
+                    # Schedule UI updates immediately (on main thread)
+                    if success:
+                        # Show dual PCB results (with one PCB marked as NG)
+                        self.after(10, lambda f=processed_frame, r=detection_results: self.complete_single_pcb_dual_scan_success(f, r))
+                    else:
+                        # Barcode scan failed
+                        self.after(10, lambda r=detection_results: self.complete_barcode_scan_failure(r))
+                    
+                except Exception as e:
+                    # Close barcode popup and show error
+                    self.logger.error(f"Error in single PCB dual scan task: {e}")
+                    if not self.barcode_scan_cancelled:
+                        error_msg = str(e)
+                        self.after(10, lambda msg=error_msg: self.complete_barcode_scan_error(msg))
+            
+            # Run barcode scanning in a separate thread
+            threading.Thread(target=run_single_pcb_dual_scan_task, daemon=True).start()
+                
+        except Exception as e:
+            messagebox.showerror("Inspection Error", f"Error starting single PCB dual mode inspection: {e}")
+            return None
+
+    def create_single_pcb_dual_scanning_popup(self, active_pcb, inactive_pcb):
+        """Create popup for single PCB dual mode scanning - NEW METHOD"""
+        # Create popup window
+        popup = tk.Toplevel(self)
+        popup.title("Single PCB Dual Mode Scanning")
+        popup.geometry("550x350")
+        popup.resizable(False, False)
+        
+        # Make it appear on top
+        popup.transient(self.parent)
+        popup.grab_set()
+        
+        # Center in screen
+        popup.update_idletasks()
+        screen_width = popup.winfo_screenwidth()
+        screen_height = popup.winfo_screenheight()
+        x = (screen_width - popup.winfo_width()) // 2
+        y = (screen_height - popup.winfo_height()) // 2
+        popup.geometry(f"+{x}+{y}")
+        
+        # Header
+        header_frame = tk.Frame(popup, bg="#fff3cd", relief='raised', bd=2)
+        header_frame.pack(fill='x', pady=(0, 10))
+        
+        tk.Label(header_frame, text=f"{active_pcb.upper()} Only Dual Mode", 
+                font=('Arial', 16, 'bold'), bg="#fff3cd", fg="#856404").pack(pady=15)
+        
+        # Content frame
+        content_frame = ttk.Frame(popup, padding=20)
+        content_frame.pack(fill='both', expand=True)
+        
+        # Instructions
+        instruction_text = (f"This mode will scan 1 barcode for {active_pcb.upper()} and automatically mark {inactive_pcb.upper()} as NG.\n"
+                        f"The result will show in dual PCB format with {inactive_pcb.upper()} marked as not inspected.")
+        ttk.Label(content_frame, text=instruction_text, wraplength=500, justify='center', 
+                font=('', 11)).pack(pady=(0, 20))
+        
+        # Active PCB Frame
+        active_frame = ttk.LabelFrame(content_frame, text=f"{active_pcb.upper()} - Active", padding=10)
+        active_frame.pack(fill='x', pady=(0, 10))
+        
+        # Active PCB Status
+        self.active_pcb_status_var = tk.StringVar(value="Ready to scan...")
+        active_status_label = ttk.Label(active_frame, textvariable=self.active_pcb_status_var, 
+                                    font=('', 10, 'italic'), foreground="blue")
+        active_status_label.pack(anchor="w")
+        
+        # Active PCB Barcode display
+        self.active_pcb_barcode_var = tk.StringVar(value="")
+        active_entry = ttk.Entry(active_frame, textvariable=self.active_pcb_barcode_var, 
+                            state="readonly", font=('Courier', 12), width=50)
+        active_entry.pack(fill="x", pady=(5, 0))
+        
+        # Inactive PCB Frame
+        inactive_frame = ttk.LabelFrame(content_frame, text=f"{inactive_pcb.upper()} - Marked as NG", padding=10)
+        inactive_frame.pack(fill='x', pady=(10, 0))
+        
+        # Inactive PCB Status
+        inactive_status_label = ttk.Label(inactive_frame, text="Will be marked as NG (not inspected)", 
+                                        font=('', 10, 'italic'), foreground="red")
+        inactive_status_label.pack(anchor="w")
+        
+        # Progress bar
+        self.single_dual_progress = ttk.Progressbar(content_frame, mode="determinate", length=500)
+        self.single_dual_progress.pack(fill="x", pady=(20, 10))
+        
+        # Time remaining label
+        self.time_remaining_var = tk.StringVar(value="Ready for scanner input...")
+        ttk.Label(content_frame, textvariable=self.time_remaining_var, font=('', 11)).pack(pady=5)
+        
+        # Button frame
+        button_frame = ttk.Frame(content_frame)
+        button_frame.pack(fill='x', pady=(20, 0))
+        
+        # Cancel button
+        cancel_btn = ttk.Button(button_frame, text="Cancel Scanning", 
+                            command=self.cancel_barcode_scan)
+        cancel_btn.pack(side='right', padx=5)
+        
+        # Prevent closing with the X button
+        popup.protocol("WM_DELETE_WINDOW", self.cancel_barcode_scan)
+        
+        return popup
+    
+
+    def process_single_pcb_dual_mode(self, full_image, barcode_data, project, project_config, active_pcb, inactive_pcb):
+        """Process single PCB in dual mode structure with proper customer detection"""
+        try:
+            # Get customer from project config
+            customer = project_config.get('customer', 'AXC')
+            project_type = project_config.get('type', 'component_detection')
+            
+            self.logger.info(f"Processing single PCB dual mode: customer={customer}, type={project_type}, active_pcb={active_pcb}")
+            
+            # Get PCB coordinates from config manager
+            current_project = self.current_project_name or project
+            pcb_coordinates = self.detector.config_manager.get_pcb_coordinates(current_project)
+            
+            # Update PCB cropper with coordinates from config
+            if pcb_coordinates:
+                for pcb, coords in pcb_coordinates.items():
+                    self.pcb_cropper.set_pcb_crop_coordinates(pcb, coords)
+            
+            # ✅ CUSTOMER-SPECIFIC PROCESSING: Use wire detection for LNK
+            if customer == 'LNK' and 'wire' in project_type.lower():
+                # Use wire detection processing for LNK
+                self.logger.info(f"Using wire detection for LNK customer in {active_pcb}")
+                
+                # Get coordinates for active PCB
+                coords = self.pcb_cropper.get_pcb_crop_coordinates(active_pcb)
+                if not coords:
+                    raise ValueError(f"No coordinates found for {active_pcb}")
+                
+                # Use detector's wire detection method for single PCB area
+                active_pcb_result = self.detector.process_single_pcb_area_with_prediction(
+                    full_image, coords, active_pcb, barcode_data, project, project_config
+                )
+                
+                if not active_pcb_result:
+                    raise ValueError(f"Wire detection failed for {active_pcb}")
+                    
+            else:
+                # Use standard component detection for AXC/LDL
+                self.logger.info(f"Using standard detection for {customer} customer in {active_pcb}")
+                
+                # Process only the active PCB with standard detection
+                active_original_crop, active_resized_crop = self.pcb_cropper.crop_and_resize_pcb_by_name(
+                    full_image, active_pcb, target_size=(240, 240)
+                )
+                
+                if active_original_crop is None or active_resized_crop is None:
+                    raise ValueError(f"Failed to crop {active_pcb} from image")
+                
+                # Process with detector using context
+                active_processed_crop, active_detection_results = self.detector.process_frame_with_context(
+                    active_resized_crop, customer, project_config
+                )
+                
+                # Create result structure compatible with wire detection
+                active_pcb_result = {
+                    'pcb_name': active_pcb,
+                    'barcode': barcode_data,
+                    'project': project,
+                    'project_config': project_config,
+                    'detected_objects': active_detection_results.get('detected_objects', []),
+                    'detected_counts': active_detection_results.get('detected_counts', {}),
+                    'processed_image': active_processed_crop,
+                    'original_crop': active_original_crop,
+                    'resized_crop': active_resized_crop,
+                    'total_objects': active_detection_results.get('total_objects', 0),
+                    'timestamp': datetime.datetime.now().isoformat(),
+                    'pcb_coordinates': self.pcb_cropper.get_pcb_crop_coordinates(active_pcb),
+                    'detection_method': f'{active_pcb}_only_dual',
+                    'order_valid': active_detection_results.get('is_valid', True),
+                    'is_valid': active_detection_results.get('is_valid', True)
+                }
+            
+            # Create inactive PCB result (marked as NG)
+            inactive_pcb_result = {
+                'pcb_name': inactive_pcb,
+                'barcode': 'NG - Not Inspected',
+                'project': 'Not Inspected',
+                'project_config': {},
+                'detected_objects': [],
+                'detected_counts': {},
+                'processed_image': None,
+                'original_crop': None,
+                'resized_crop': None,
+                'total_objects': 0,
+                'timestamp': datetime.datetime.now().isoformat(),
+                'pcb_coordinates': self.pcb_cropper.get_pcb_crop_coordinates(inactive_pcb),
+                'detection_method': f'{inactive_pcb}_marked_ng',
+                'order_valid': False,
+                'is_valid': False,
+                'marked_as_ng': True,
+                'ng_reason': 'PCB not selected for inspection'
+            }
+            
+            # Create dual PCB results structure
+            pcb_results = {
+                active_pcb: active_pcb_result,
+                inactive_pcb: inactive_pcb_result
+            }
+            
+            # Create mapping structure
+            pcb_mapping = {
+                active_pcb: {
+                    'barcode': barcode_data,
+                    'project': project,
+                    'config': project_config
+                },
+                inactive_pcb: {
+                    'barcode': 'NG - Not Inspected',
+                    'project': 'Not Inspected',
+                    'config': {}
+                }
+            }
+            
+            # ✅ DETECTION METHOD SPECIFIC RESULTS
+            if customer == 'LNK' and 'wire' in project_type.lower():
+                # Wire detection specific results
+                wire_validation = active_pcb_result.get('wire_validation', {})
+                detected_colors = active_pcb_result.get('detected_colors', [])
+                
+                detection_results = {
+                    'timestamp': datetime.datetime.now().isoformat(),
+                    'barcode': barcode_data,
+                    'project': project,
+                    'customer': customer,
+                    'project_config': project_config,
+                    'detection_method': f'single_pcb_dual_mode_wire_{active_pcb}',
+                    'barcode_source': 'manual_scanner',
+                    
+                    # Wire detection results
+                    'detected_counts': active_pcb_result.get('detected_counts', {}),
+                    'detected_objects': active_pcb_result.get('detected_objects', []),
+                    'detected_colors': detected_colors,
+                    'is_valid': active_pcb_result.get('order_valid', True),
+                    'total_objects_detected': active_pcb_result.get('total_objects', 0),
+                    
+                    # Wire validation summary
+                    'wire_validation_summary': {
+                        f'{active_pcb}_valid': wire_validation.get('sequence_correct', True),
+                        f'{inactive_pcb}_valid': False,
+                        'both_valid': False,  # Only one PCB processed
+                        'total_wires': len(detected_colors),
+                        'color_distribution': active_pcb_result.get('detected_counts', {})
+                    },
+                    
+                    # Validation details for wire detection
+                    'validation_details': {
+                        f'wire_sequence_{active_pcb}': {
+                            'required': 'Red < Yellow < Grey < Purple',
+                            'detected': wire_validation.get('sequence_correct', True),
+                            'valid': wire_validation.get('sequence_correct', True)
+                        },
+                        f'wire_sequence_{inactive_pcb}': {
+                            'required': 'Red < Yellow < Grey < Purple',
+                            'detected': False,
+                            'valid': False
+                        }
+                    }
+                }
+            else:
+                # Standard component detection results
+                detection_results = {
+                    'timestamp': datetime.datetime.now().isoformat(),
+                    'barcode': barcode_data,
+                    'project': project,
+                    'customer': customer,
+                    'project_config': project_config,
+                    'detection_method': f'single_pcb_dual_mode_standard_{active_pcb}',
+                    'barcode_source': 'manual_scanner',
+                    
+                    # Standard detection results
+                    'detected_counts': active_pcb_result.get('detected_counts', {}),
+                    'detected_objects': active_pcb_result.get('detected_objects', []),
+                    'is_valid': active_pcb_result.get('is_valid', True),
+                    'total_objects_detected': active_pcb_result.get('total_objects', 0),
+                    'missing_components': active_pcb_result.get('missing_components', [])
+                }
+            
+            # Add common dual PCB structure fields
+            detection_results.update({
+                # Dual PCB structure
+                'pcb_mapping': pcb_mapping,
+                'pcb_results': pcb_results,
+                'pcb1_objects': len(pcb_results.get('pcb1', {}).get('detected_objects', [])),
+                'pcb2_objects': len(pcb_results.get('pcb2', {}).get('detected_objects', [])),
+                'pcb_areas_processed': 1,  # Only one PCB actually processed
+                
+                # Special flags for single PCB dual mode
+                'single_pcb_dual_mode': True,
+                'active_pcb': active_pcb,
+                'inactive_pcb': inactive_pcb,
+                'inactive_pcb_marked_ng': True,
+                
+                # Compatibility fields
+                'color_valid': True,
+                'color_name': None,
+                'project_color': None,
+                'hsv_values': {},
+            })
+            
+            # Create processed frame with overlaid results
+            processed_frame = full_image.copy()
+            
+            # Overlay the active PCB processed crop
+            coords = self.pcb_cropper.get_pcb_crop_coordinates(active_pcb)
+            if coords:
+                x, y, w, h = coords
+                
+                # Get processed image from result
+                if customer == 'LNK' and 'wire' in project_type.lower():
+                    processed_crop = active_pcb_result.get('processed_image')
+                else:
+                    processed_crop = active_pcb_result.get('processed_image')
+                
+                if processed_crop is not None:
+                    processed_crop_resized = cv2.resize(processed_crop, (w, h))
+                    processed_frame[y:y+h, x:x+w] = processed_crop_resized
+                
+                # Draw active PCB border with status
+                if detection_results['is_valid']:
+                    cv2.rectangle(processed_frame, (x, y), (x + w, y + h), (0, 255, 0), 3)
+                    cv2.putText(processed_frame, f"{active_pcb.upper()}: OK", 
+                            (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                else:
+                    cv2.rectangle(processed_frame, (x, y), (x + w, y + h), (0, 165, 255), 3)
+                    cv2.putText(processed_frame, f"{active_pcb.upper()}: NG", 
+                            (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 165, 255), 2)
+            
+            # Draw inactive PCB border (red) and mark as NG
+            inactive_coords = self.pcb_cropper.get_pcb_crop_coordinates(inactive_pcb)
+            if inactive_coords:
+                x, y, w, h = inactive_coords
+                cv2.rectangle(processed_frame, (x, y), (x + w, y + h), (0, 0, 255), 3)
+                cv2.putText(processed_frame, f"{inactive_pcb.upper()}: NG", 
+                        (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                cv2.putText(processed_frame, "NOT INSPECTED", 
+                        (x + 10, y + h//2), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            
+            self.logger.info(f"Successfully processed single PCB dual mode: {active_pcb} active ({customer} {project_type}), {inactive_pcb} marked as NG")
+            return processed_frame, detection_results
+            
+        except Exception as e:
+            self.logger.error(f"Error in single PCB dual mode processing: {e}")
+            import traceback
+            self.logger.error(f"Full traceback: {traceback.format_exc()}")
+            return full_image, None
+        
+    def complete_single_pcb_dual_scan_success(self, processed_frame, detection_results):
+        """Complete successful single PCB dual mode scan - NEW METHOD"""
+        try:
+            # Close barcode popup
+            if self.barcode_popup:
+                self.barcode_popup.destroy()
+                self.barcode_popup = None
+            
+            # Convert frame for display
+            frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
+            
+            # Put in queue for display
+            self.queue.put((frame_rgb, detection_results))
+            
+            # Save detection results
+            image_path = self.detector.save_inspection_image(processed_frame, detection_results, self.latest_frame_full)
+            self.last_image_path = image_path
+            
+            # Log to database if logger is enabled
+            if self.detector.db_logger:
+                # Log only the active PCB to database
+                active_pcb = detection_results['active_pcb']
+                active_pcb_result = detection_results['pcb_results'][active_pcb]
+                
+                # Create component counts in expected format
+                component_counts = {}
+                for component, count in active_pcb_result.get('detected_counts', {}).items():
+                    component_counts[component] = {
+                        'expected': 1,  # Default expected count
+                        'actual': count
+                    }
+                
+                # Log individual inspection for active PCB only
+                self.detector.db_logger.log_inspection(
+                    barcode=detection_results['barcode'],
+                    project=detection_results['project'],
+                    valid=detection_results['is_valid'],
+                    color_name=None,
+                    color_valid=True,
+                    component_counts=component_counts,
+                    hsv_values={},
+                    image_path=image_path,
+                    notes=f"Single PCB dual mode - {active_pcb.upper()} only"
+                )
+            
+            # Show dual PCB results popup (with one PCB marked as NG)
+            self.show_dual_serial_result_popup(detection_results, image_path)
+            
+            self.latest_detection_results = detection_results
+            
+        except Exception as e:
+            self.logger.error(f"Error completing single PCB dual scan: {e}")
+            messagebox.showerror("Error", f"Error completing single PCB dual inspection: {e}")
+        
+    def run_dual_pcb_single_serial_inspection(self):
+        """Run inspection with single barcode for both PCBs"""
+        try:
+            # Close any existing result popup
+            if self.last_result_popup:
+                self.last_result_popup.destroy()
+        except Exception as err:
+            self.logger.error(f'Destroy popup found exception {repr(err)}')
+        
+        try:
+            if self.latest_raw_frame is None:
+                messagebox.showinfo("Inspection", "No frame available for inspection")
+                return
+            
+            # Check if manual scanner is selected but no port is chosen
+            if self.use_manual_scanner.get() and not self.selected_serial_port.get():
+                messagebox.showwarning("No Serial Port", "Please select a serial port for manual scanner.")
+                return
+            
+            self.logger.info("Starting dual PCB single serial inspection")
+            
+            # Reset cancel flag
+            self.barcode_scan_cancelled = False
+            
+            # Create and show barcode scanning popup
+            self.barcode_popup = self.create_barcode_scanning_popup()
+            
+            # Create a background task to run barcode scanning and update UI after
+            def run_dual_pcb_single_scan_task():
+                try:
+                    # Check if manual scanner is enabled
+                    if self.use_manual_scanner.get():
+                        # === MANUAL SCANNER MODE ===
+                        try:
+                            # Update popup to show manual scanner mode
+                            if self.barcode_popup and hasattr(self, 'time_remaining_var'):
+                                self.after(10, lambda: self.time_remaining_var.set("Ready for scanner input... (Dual PCB Mode)"))
+                            
+                            # Configure manual scanner
+                            self.detector.manual_scanner.set_serial_config(
+                                port=self.selected_serial_port.get(),
+                                baudrate=9600,
+                                timeout=0.1
+                            )
+                            
+                            # Wait for barcode scan
+                            barcode_data, project, project_config, scan_success = self.detector.manual_scanner.wait_for_barcode_input(30)
+                            
+                            # Check if scan was cancelled
+                            if self.barcode_scan_cancelled:
+                                return
+                            
+                            if scan_success and barcode_data:
+                                # Show barcode immediately
+                                self.after(1, lambda bd=barcode_data: self.update_barcode_display(bd, "Barcode received!"))
+                                
+                                # Use default project if not found
+                                if not project:
+                                    project = "Default_Project"
+                                    project_config = {
+                                        "customer": "AXC",
+                                        "description": "Default Project"
+                                    }
+                                
+                                # Auto-configure processing mode based on project
+                                self.auto_configure_processing_mode(project, project_config)
+                                
+                                # Process dual PCB with single barcode
+                                self.after(1, lambda: self.time_remaining_var.set("Processing both PCB areas..."))
+                                
+                                processed_frame, detection_results = self.process_dual_pcb_with_single_barcode(
+                                    self.latest_frame_full,
+                                    barcode_data,
+                                    project,
+                                    project_config
+                                )
+                                
+                                success = detection_results is not None
+                                    
+                            else:
+                                success = False
+                                detection_results = {
+                                    'timestamp': datetime.datetime.now().isoformat(),
+                                    'barcode': None,
+                                    'barcode_scan_failed': True,
+                                    'error_message': 'Barcode scan failed or timed out'
+                                }
+                                processed_frame = None
+                                
+                        except Exception as manual_error:
+                            self.logger.error(f"Manual scanner error: {manual_error}")
+                            success = False
+                            detection_results = {
+                                'timestamp': datetime.datetime.now().isoformat(),
+                                'barcode': None,
+                                'barcode_scan_failed': True,
+                                'error_message': f'Manual scanner error: {str(manual_error)}'
+                            }
+                            processed_frame = None
+                            
+                    else:
+                        # === CAMERA BARCODE MODE ===
+                        def progress_callback(progress):
+                            if not self.barcode_scan_cancelled:
+                                self.after(10, lambda p=progress: self.update_barcode_progress(p))
+                        
+                        # Use the camera barcode method
                         processed_frame, detection_results, success = self.detector.process_frame_barcode_first(
                             input_frame=None,
                             barcode_timeout=10,
@@ -1812,16 +2704,299 @@ class CameraFrame(ttk.Frame):
                     
                 except Exception as e:
                     # Close barcode popup and show error
-                    self.logger.error(f"Error in barcode scan task: {e}")
+                    self.logger.error(f"Error in dual PCB single scan task: {e}")
                     if not self.barcode_scan_cancelled:
                         error_msg = str(e)
                         self.after(10, lambda msg=error_msg: self.complete_barcode_scan_error(msg))
             
             # Run barcode scanning in a separate thread
-            threading.Thread(target=run_barcode_scan_task, daemon=True).start()
+            threading.Thread(target=run_dual_pcb_single_scan_task, daemon=True).start()
                 
         except Exception as e:
-            messagebox.showerror("Inspection Error", f"Error starting inspection: {e}")
+            messagebox.showerror("Inspection Error", f"Error starting dual PCB single serial inspection: {e}")
+        return None
+        
+    
+
+
+    def run_single_pcb_inspection(self, pcb_mode):
+        """Run inspection for single PCB (PCB1 or PCB2 only)"""
+        try:
+            # Close any existing result popup
+            if self.last_result_popup:
+                self.last_result_popup.destroy()
+        except Exception as err:
+            self.logger.error(f'Destroy popup found exception {repr(err)}')
+        
+        try:
+            if self.latest_raw_frame is None:
+                messagebox.showinfo("Inspection", "No frame available for inspection")
+                return
+            
+            # Check if manual scanner is selected but no port is chosen
+            if self.use_manual_scanner.get() and not self.selected_serial_port.get():
+                messagebox.showwarning("No Serial Port", "Please select a serial port for manual scanner.")
+                return
+            
+            self.logger.info(f"Starting single PCB inspection in mode: {pcb_mode}")
+            
+            # Reset cancel flag
+            self.barcode_scan_cancelled = False
+            
+            # Create and show barcode scanning popup
+            self.barcode_popup = self.create_barcode_scanning_popup()
+            
+            # Create a background task to run barcode scanning and update UI after
+            def run_single_pcb_scan_task():
+                try:
+                    # Check if manual scanner is enabled
+                    if self.use_manual_scanner.get():
+                        # === MANUAL SCANNER MODE ===
+                        try:
+                            # Update popup to show manual scanner mode
+                            if self.barcode_popup and hasattr(self, 'time_remaining_var'):
+                                self.after(10, lambda: self.time_remaining_var.set(f"Ready for scanner input... ({pcb_mode.upper()})"))
+                            
+                            # Configure manual scanner
+                            self.detector.manual_scanner.set_serial_config(
+                                port=self.selected_serial_port.get(),
+                                baudrate=9600,
+                                timeout=0.1
+                            )
+                            
+                            # Update progress to show we're ready
+                            self.after(10, lambda: self.update_barcode_progress(5))
+                            
+                            # Wait for barcode scan
+                            barcode_data, project, project_config, scan_success = self.detector.manual_scanner.wait_for_barcode_input(30)
+                            
+                            # Check if scan was cancelled
+                            if self.barcode_scan_cancelled:
+                                return
+                            
+                            if scan_success and barcode_data:
+                                # Show barcode immediately
+                                self.after(1, lambda bd=barcode_data: self.update_barcode_display(bd, "Barcode received!"))
+                                
+                                # Update progress to show processing
+                                self.after(1, lambda: self.update_barcode_progress(100))
+                                
+                                # Use default project if not found
+                                if not project:
+                                    project = "Default_Project"
+                                    project_config = {
+                                        "customer": "AXC",
+                                        "description": "Default Project"
+                                    }
+                                    self.logger.warning(f"Using default project for barcode: {barcode_data}")
+                                
+                                # Auto-configure processing mode based on project
+                                self.auto_configure_processing_mode(project, project_config)
+                                
+                                # Process single PCB
+                                self.after(1, lambda: self.time_remaining_var.set(f"Processing {pcb_mode.upper()} area..."))
+                                
+                                processed_frame, detection_results = self.process_single_pcb_with_serial(
+                                    self.latest_frame_full,
+                                    barcode_data,
+                                    project,
+                                    project_config,
+                                    'pcb1' if pcb_mode == 'pcb1_only' else 'pcb2'
+                                )
+                                
+                                success = detection_results is not None
+                                    
+                            else:
+                                success = False
+                                detection_results = {
+                                    'timestamp': datetime.datetime.now().isoformat(),
+                                    'barcode': None,
+                                    'barcode_scan_failed': True,
+                                    'error_message': 'Barcode scan failed or timed out'
+                                }
+                                processed_frame = None
+                                
+                        except Exception as manual_error:
+                            self.logger.error(f"Manual scanner error: {manual_error}")
+                            error_msg = f"Error: {str(manual_error)}"
+                            self.after(1, lambda msg=error_msg: self.update_barcode_display("", msg))
+                            
+                            success = False
+                            detection_results = {
+                                'timestamp': datetime.datetime.now().isoformat(),
+                                'barcode': None,
+                                'barcode_scan_failed': True,
+                                'error_message': f'Manual scanner error: {str(manual_error)}'
+                            }
+                            processed_frame = None
+                            
+                    else:
+                        # === CAMERA BARCODE MODE ===
+                        def progress_callback(progress):
+                            if not self.barcode_scan_cancelled:
+                                self.after(10, lambda p=progress: self.update_barcode_progress(p))
+                        
+                        # Use the camera barcode method
+                        processed_frame, detection_results, success = self.detector.process_frame_barcode_first(
+                            input_frame=None,
+                            barcode_timeout=10,
+                            progress_callback=progress_callback
+                        )
+                    
+                    # Check if scan was cancelled during processing
+                    if self.barcode_scan_cancelled:
+                        return
+                    
+                    # Schedule UI updates immediately (on main thread)
+                    if success:
+                        # Barcode found, inspection completed
+                        self.after(10, lambda f=processed_frame, r=detection_results: self.complete_barcode_scan_success(f, r))
+                    else:
+                        # Barcode scan failed
+                        self.after(10, lambda r=detection_results: self.complete_barcode_scan_failure(r))
+                    
+                except Exception as e:
+                    # Close barcode popup and show error
+                    self.logger.error(f"Error in single PCB scan task: {e}")
+                    if not self.barcode_scan_cancelled:
+                        error_msg = str(e)
+                        self.after(10, lambda msg=error_msg: self.complete_barcode_scan_error(msg))
+            
+            # Run barcode scanning in a separate thread
+            threading.Thread(target=run_single_pcb_scan_task, daemon=True).start()
+                
+        except Exception as e:
+            messagebox.showerror("Inspection Error", f"Error starting single PCB inspection: {e}")
+            return None
+        
+    def process_single_pcb_with_serial(self, full_image, barcode_data, project, project_config, pcb_name):
+        """Process single PCB inspection with serial mapping using PCBCropper"""
+        try:
+            # Get customer from project config
+            customer = project_config.get('customer', 'AXC')
+            
+            # Get PCB coordinates from config manager using the current project
+            current_project = self.current_project_name or project
+            pcb_coordinates = self.detector.config_manager.get_pcb_coordinates(current_project)
+            
+            # Update PCB cropper with coordinates from config
+            if pcb_coordinates:
+                for pcb, coords in pcb_coordinates.items():
+                    self.pcb_cropper.set_pcb_crop_coordinates(pcb, coords)
+                self.logger.info(f"Updated PCB cropper coordinates from project {current_project}")
+            
+            # Use PCB cropper to crop and resize the specific PCB
+            original_crop, resized_crop = self.pcb_cropper.crop_and_resize_pcb_by_name(
+                full_image, pcb_name, target_size=(240, 240)
+            )
+            
+            if original_crop is None or resized_crop is None:
+                raise ValueError(f"Failed to crop {pcb_name} from image")
+            
+            # ✅ USE CONTEXT-AWARE PROCESSING
+            processed_crop, detection_results = self.detector.process_frame_with_context(
+                resized_crop, customer, project_config
+            )
+            
+            # Add serial mapping information
+            detection_results['barcode'] = barcode_data
+            detection_results['project'] = project
+            detection_results['project_config'] = project_config
+            detection_results['pcb_name'] = pcb_name
+            detection_results['pcb_coordinates'] = self.pcb_cropper.get_pcb_crop_coordinates(pcb_name)
+            detection_results['detection_method'] = f'{pcb_name}_only'
+            detection_results['original_crop'] = original_crop
+            detection_results['resized_crop'] = resized_crop
+            detection_results['processed_crop'] = processed_crop
+            
+            # Create a full image with the processed crop overlaid
+            processed_frame = full_image.copy()
+            
+            # Get coordinates for overlay
+            coords = self.pcb_cropper.get_pcb_crop_coordinates(pcb_name)
+            if coords:
+                x, y, w, h = coords
+                # Resize processed crop back to original crop size
+                processed_crop_resized = cv2.resize(processed_crop, (w, h))
+                processed_frame[y:y+h, x:x+w] = processed_crop_resized
+            
+            self.logger.info(f"Successfully processed {pcb_name} with customer {customer} and coordinates {coords}")
+            return processed_frame, detection_results
+            
+        except Exception as e:
+            self.logger.error(f"Error in single PCB with serial processing: {e}")
+            return full_image, None
+        
+    def run_standard_inspection(self):
+        """Run standard single PCB inspection (legacy mode)"""
+        try:
+            # Close any existing result popup
+            if self.last_result_popup:
+                self.last_result_popup.destroy()
+        except Exception as err:
+            self.logger.error(f'Destroy popup found exception {repr(err)}')
+        
+        try:
+            if self.latest_raw_frame is None:
+                messagebox.showinfo("Inspection", "No frame available for inspection")
+                return
+            
+            self.logger.info("Starting standard inspection mode (legacy)")
+            
+            # Create and show working popup
+            working_popup = self.create_working_popup()
+            
+            # Create a background task to run inference and update UI after
+            def run_standard_inference_task():
+                try:
+                    # Process frame with detector (standard single PCB mode)
+                    processed_frame, detection_results = self.detector.process_frame(self.latest_raw_frame)
+                    
+                    # Add standard processing metadata
+                    detection_results['detection_method'] = 'standard_single_pcb'
+                    detection_results['barcode_source'] = 'none'
+                    detection_results['processing_mode'] = 'legacy'
+                    
+                    self.logger.info('Finished standard process_frame')
+                    
+                    # Convert to RGB for Tkinter
+                    frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
+                    
+                    # Put in queue for display
+                    self.queue.put((frame_rgb, detection_results))
+                    
+                    # Save detection results if logging is enabled
+                    image_path = self.detector.save_inspection_image(processed_frame, detection_results, self.latest_frame_full)
+                    
+                    # Store the image path for later use
+                    self.last_image_path = image_path
+                    
+                    # Log to database if logger is enabled
+                    if self.detector.db_logger:
+                        self.detector.log_inspection_result(detection_results, image_path)
+                    
+                    # Schedule UI updates (on main thread)
+                    # First destroy working popup
+                    self.after(100, lambda: self.safe_destroy(working_popup))
+                    # Then show results popup
+                    self.after(200, lambda: self.show_result_popup(detection_results, image_path))
+                    
+                    self.latest_detection_results = detection_results
+                    return detection_results
+                    
+                except Exception as e:
+                    # Close working popup and show error
+                    err_msg = f"Error running standard inspection: {e}"
+                    self.logger.error(err_msg)
+                    self.after(100, lambda: self.safe_destroy(working_popup))
+                    self.after(200, lambda msg=err_msg: messagebox.showerror("Inspection Error", msg))
+                    return None
+            
+            # Run inference in a separate thread to avoid freezing the UI
+            threading.Thread(target=run_standard_inference_task, daemon=True).start()
+                
+        except Exception as e:
+            messagebox.showerror("Inspection Error", f"Error starting standard inspection: {e}")
             return None
 
     def complete_barcode_scan_success(self, processed_frame, detection_results):
@@ -1959,7 +3134,7 @@ class CameraFrame(ttk.Frame):
             return None
     
     def update_results_panel(self, results):
-        """Update the side panel with inspection results"""
+        """Update the side panel with inspection results - Use detector validation"""
         if not results:
             return
             
@@ -1973,100 +3148,68 @@ class CameraFrame(ttk.Frame):
         # Project
         self.project_var.set(results['project'] or "Unknown")
         
-        # Determine overall result
-        color_valid = results['color_valid'] if results['project_color'] is not None else True
-        overall_valid = results['is_valid'] and color_valid
+        # ✅ USE DETECTOR VALIDATION instead of hardcoded logic
+        overall_valid = results.get('is_valid', False)
+        color_valid = results.get('color_valid', True)
         
-        # Update result indicator (using bg for tk.Label)
-        if overall_valid:
+        # Update result indicator
+        if overall_valid and color_valid:
             self.result_indicator.config(text="PASS", fg="green", bg="#e6ffe6")
-            self.status_frame.config(bg="#e6ffe6")  # Light green
+            self.status_frame.config(bg="#e6ffe6")
         else:
             self.result_indicator.config(text="FAIL", fg="red", bg="#ffe6e6")
-            self.status_frame.config(bg="#ffe6e6")  # Light red
+            self.status_frame.config(bg="#ffe6e6")
         
-        # Get customer from results (fix the hardcoded issue)
-        customer = results.get('customer', 'AXC')  # ✅ Get from results with AXC as fallback
+        # ✅ GET VALIDATION FROM DETECTOR RESULTS instead of hardcoding
+        customer = results.get('customer', 'AXC')
         project_config = results.get('project_config', {})
         
-        # Update component counts
-        # First clear existing component frames
+        # Clear existing component frames
         for widget in self.counts_frame.winfo_children():
             widget.destroy()
+        
+        # ✅ USE DETECTOR'S COMPONENT VALIDATION
+        component_validation = results.get('component_validation', {})
+        expected_counts = results.get('expected_counts', {})
+        detected_counts = results.get('detected_counts', {})
+        
+        row = 0
+        for component, count in detected_counts.items():
+            expected = expected_counts.get(component, 0)
+            is_valid = component_validation.get(component, {}).get('valid', False)
             
-        if customer == 'LDL':
-            row = 0
-            for component, count in results['detected_counts'].items():
-                expected = project_config.get("spacer_count", 3) if component == 'spacer' else (
-                    results['project_color'] is not None if component == 'sticker' else 
-                    project_config.get("label_count", 2))
-                
-                ttk.Label(self.counts_frame, text=f"{component.capitalize()}:").grid(
-                    row=row, column=0, sticky="w", padx=5, pady=2)
-                
-                count_text = f"{count}/{expected}"
-                count_color = "green" if count >= expected else "red"
-                count_label = ttk.Label(self.counts_frame, text=count_text, foreground=count_color)
-                count_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
-                
-                row += 1
-                
-        elif customer == 'AXC':
-            required_counts = {
-                "rubber": 1,
-                "triangle": 1,
-                "curved": 4,
-                "screw": 4,
-                "black dome": 1,
-                "black rectangle": 1,
-                "speaker": 1
-            }
-            row = 0
-            for component, count in results['detected_counts'].items():
-                expected = required_counts.get(component, 0)
-                
-                ttk.Label(self.counts_frame, text=f"{class_to_pn.get(component, component).upper()}:").grid(
-                    row=row, column=0, sticky="w", padx=5, pady=2)
-                
-                count_text = f"{count}/{expected}"
-                count_color = "green" if count >= expected else "red"
-                count_label = ttk.Label(self.counts_frame, text=count_text, foreground=count_color)
-                count_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
-                row += 1
-                
-        elif customer == 'LNK':
-            # LNK wire detection display
-            wire_validation = results.get('wire_validation_summary', {})
-            required_colors = ['Red', 'Yellow', 'Grey', 'Purple']
+            # ✅ USE DETECTOR METHOD for display name
+            display_name = self.detector.get_component_display_name(component, customer)
             
-            row = 0
-            for color in required_colors:
-                count = results['detected_counts'].get(color, 0)
-                expected = 2  # LNK expects 2 of each color (dual PCB)
-                
-                ttk.Label(self.counts_frame, text=f"{color} Wires:").grid(
-                    row=row, column=0, sticky="w", padx=5, pady=2)
-                
-                count_text = f"{count}/{expected}"
-                count_color = "green" if count >= expected else "red"
-                count_label = ttk.Label(self.counts_frame, text=count_text, foreground=count_color)
-                count_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
-                row += 1
-            
-            # Add wire sequence status
-            row += 1
-            ttk.Label(self.counts_frame, text="Wire Sequence:").grid(
+            ttk.Label(self.counts_frame, text=f"{display_name}:").grid(
                 row=row, column=0, sticky="w", padx=5, pady=2)
             
-            both_valid = wire_validation.get('both_valid', False)
-            sequence_text = "OK" if both_valid else "NG"
-            sequence_color = "green" if both_valid else "red"
-            sequence_label = ttk.Label(self.counts_frame, text=sequence_text, foreground=sequence_color)
-            sequence_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
-    
-        # Color validation
-        if results['project_color'] is not None:
-            # Show color frame if not already visible
+            count_text = f"{count}/{expected}"
+            count_color = "green" if is_valid else "red"
+            count_label = ttk.Label(self.counts_frame, text=count_text, foreground=count_color)
+            count_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
+            row += 1
+        
+        # ✅ USE DETECTOR'S WIRE VALIDATION for LNK
+        if customer == 'LNK':
+            wire_validation = results.get('wire_validation', {})
+            
+            # Add wire sequence status from detector results
+            if wire_validation:
+                row += 1
+                ttk.Label(self.counts_frame, text="Wire Sequence:").grid(
+                    row=row, column=0, sticky="w", padx=5, pady=2)
+                
+                sequence_correct = wire_validation.get('sequence_correct', False)
+                sequence_text = "OK" if sequence_correct else "NG"
+                sequence_color = "green" if sequence_correct else "red"
+                sequence_label = ttk.Label(self.counts_frame, text=sequence_text, foreground=sequence_color)
+                sequence_label.grid(row=row, column=1, sticky="w", padx=5, pady=2)
+        
+        # ✅ USE DETECTOR'S COLOR VALIDATION
+        color_validation = results.get('color_validation', {})
+        if color_validation.get('enabled', False):
+            # Show color frame
             if not self.color_frame.winfo_manager():
                 self.color_frame.pack(fill="x", pady=5, after=self.counts_frame)
                 
@@ -2074,30 +3217,28 @@ class CameraFrame(ttk.Frame):
             for widget in self.color_frame.winfo_children():
                 widget.destroy()
                 
-            # Add color info
+            # Add color info from detector results
+            expected_color = color_validation.get('expected')
+            detected_color = color_validation.get('detected')
+            is_color_valid = color_validation.get('valid', False)
+            
             ttk.Label(self.color_frame, text="Expected:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
-            ttk.Label(self.color_frame, text=results['project_color']).grid(
-                row=0, column=1, sticky="w", padx=5, pady=2)
+            ttk.Label(self.color_frame, text=expected_color or "None").grid(row=0, column=1, sticky="w", padx=5, pady=2)
             
             ttk.Label(self.color_frame, text="Detected:").grid(row=1, column=0, sticky="w", padx=5, pady=2)
-            ttk.Label(self.color_frame, text=results['color_name'] or "Not detected").grid(
-                row=1, column=1, sticky="w", padx=5, pady=2)
+            ttk.Label(self.color_frame, text=detected_color or "Not detected").grid(row=1, column=1, sticky="w", padx=5, pady=2)
             
             ttk.Label(self.color_frame, text="Status:").grid(row=2, column=0, sticky="w", padx=5, pady=2)
-            color_status = "OK" if results['color_valid'] else "NG"
-            color_label = ttk.Label(self.color_frame, 
-                                  text=color_status,
-                                  foreground="green" if results['color_valid'] else "red")
+            color_status = "OK" if is_color_valid else "NG"
+            color_label = ttk.Label(self.color_frame, text=color_status,
+                                foreground="green" if is_color_valid else "red")
             color_label.grid(row=2, column=1, sticky="w", padx=5, pady=2)
-            
-            # Configure grid for the color frame
-            self.color_frame.columnconfigure(0, weight=1)
-            self.color_frame.columnconfigure(1, weight=1)
         else:
             # Hide color frame
             if self.color_frame.winfo_manager():
                 self.color_frame.pack_forget()
         
+        # Rest of the method remains the same...
         # Update image if available
         if hasattr(self, 'last_image_path') and self.last_image_path and os.path.exists(self.last_image_path):
             # Load and display thumbnail
@@ -2123,6 +3264,7 @@ class CameraFrame(ttk.Frame):
         # Make sure the scrollbar updates
         self.result_content.update_idletasks()
         self.result_canvas.configure(scrollregion=self.result_canvas.bbox("all"))
+
 
     def view_last_image(self):
         """Open the last captured image"""

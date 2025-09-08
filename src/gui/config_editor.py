@@ -6,6 +6,7 @@ from tkinter import ttk, filedialog, messagebox, colorchooser
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
+import logging
 
 # Add parent directory to path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -132,10 +133,11 @@ class ColorHSVFrame(ttk.Frame):
 class ProjectFrame(ttk.Frame):
     """Frame for editing project configuration"""
     
-    def __init__(self, parent, project_name, color, label_count, available_colors, on_update=None):
+    def __init__(self, parent, project_name, project_data, available_colors, on_update=None):
         super().__init__(parent, padding=10)
         self.parent = parent
         self.project_name = project_name
+        self.project_data = project_data  # Store full project data
         self.on_update = on_update
         
         # Create widgets
@@ -143,40 +145,212 @@ class ProjectFrame(ttk.Frame):
         
         # Color selector
         ttk.Label(self, text="Color:").grid(row=1, column=0, sticky='w')
+        color = project_data.get('color')
         self.color_var = tk.StringVar(value=color if color else "None")
         color_menu = ttk.Combobox(self, textvariable=self.color_var, values=["None"] + available_colors)
         color_menu.grid(row=1, column=1, columnspan=2, sticky='ew')
         
         # Label count selector
         ttk.Label(self, text="Required Labels:").grid(row=2, column=0, sticky='w')
-        self.label_count_var = tk.IntVar(value=label_count)
+        self.label_count_var = tk.IntVar(value=project_data.get('label_count', 0))
         ttk.Spinbox(self, from_=0, to=10, width=5, textvariable=self.label_count_var).grid(row=2, column=1, sticky='w')
         
-        # Update button
-        ttk.Button(self, text="Update", command=self.on_update_click).grid(row=4, column=2, sticky='e', pady=5)
+        # Customer selector
+        ttk.Label(self, text="Customer:").grid(row=3, column=0, sticky='w')
+        self.customer_var = tk.StringVar(value=project_data.get('customer', 'AXC'))
+        customer_menu = ttk.Combobox(self, textvariable=self.customer_var, 
+                                   values=["AXC", "LNK", "LDL"], width=10)
+        customer_menu.grid(row=3, column=1, sticky='w')
+        customer_menu.bind('<<ComboboxSelected>>', self._on_customer_change)
         
-        # Configure grid
+        # ✅ NEW: PCB Inspection Configuration Section (MOVED TO THE TOP)
+        pcb_config_frame = ttk.LabelFrame(self, text="PCB Inspection Configuration", padding=10)
+        pcb_config_frame.grid(row=4, column=0, columnspan=3, sticky='ew', pady=(10, 0))
+        
+        # ✅ PCB Inspection Selection
+        pcb_selection_frame = ttk.Frame(pcb_config_frame)
+        pcb_selection_frame.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(5, 0))
+        
+        ttk.Label(pcb_selection_frame, text="PCB Inspection Selection:", 
+                 font=('', 10, 'bold')).grid(row=0, column=0, columnspan=3, sticky='w', pady=(0, 5))
+        
+        # PCB1 Inspection Checkbox
+        self.pcb1_enabled_var = tk.BooleanVar(value=project_data.get('pcb1_enabled', True))
+        self.pcb1_chk = ttk.Checkbutton(pcb_selection_frame, text="Enable PCB1 Inspection", 
+                                       variable=self.pcb1_enabled_var, command=self._on_pcb_selection_change)
+        self.pcb1_chk.grid(row=1, column=0, sticky='w', padx=(20, 10))
+        
+        # PCB2 Inspection Checkbox
+        self.pcb2_enabled_var = tk.BooleanVar(value=project_data.get('pcb2_enabled', True))
+        self.pcb2_chk = ttk.Checkbutton(pcb_selection_frame, text="Enable PCB2 Inspection", 
+                                       variable=self.pcb2_enabled_var, command=self._on_pcb_selection_change)
+        self.pcb2_chk.grid(row=1, column=1, sticky='w', padx=(10, 0))
+        
+        # PCB Selection Status Display
+        self.pcb_status_var = tk.StringVar()
+        self.pcb_status_label = ttk.Label(pcb_selection_frame, textvariable=self.pcb_status_var, 
+                                        font=('', 9, 'italic'), foreground='blue')
+        self.pcb_status_label.grid(row=2, column=0, columnspan=3, sticky='w', padx=(20, 0), pady=(5, 0))
+        
+        # Wire Detection Configuration (for LNK projects)
+        self.wire_config_frame = ttk.LabelFrame(self, text="Wire Detection Configuration", padding=10)
+        
+        # Required Colors
+        ttk.Label(self.wire_config_frame, text="Required Wire Colors:").grid(row=0, column=0, sticky='w')
+        required_colors = project_data.get('required_colors', ['Red', 'Yellow', 'Grey', 'Purple'])
+        self.required_colors_var = tk.StringVar(value=', '.join(required_colors))
+        colors_entry = ttk.Entry(self.wire_config_frame, textvariable=self.required_colors_var, width=30)
+        colors_entry.grid(row=0, column=1, sticky='ew', padx=(5, 0))
+        
+        # Wire Sequence Required
+        self.wire_sequence_var = tk.BooleanVar(value=project_data.get('wire_sequence_required', True))
+        ttk.Checkbutton(self.wire_config_frame, text="Wire Sequence Validation Required", 
+                       variable=self.wire_sequence_var).grid(row=1, column=0, columnspan=2, sticky='w', pady=(5, 0))
+        
+        # Update button
+        ttk.Button(self, text="Update Project", command=self.on_update_click).grid(row=6, column=2, sticky='e', pady=10)
+        
+        # Configure grid columns
         self.columnconfigure(1, weight=1)
-    
+        pcb_config_frame.columnconfigure(1, weight=1)
+        pcb_selection_frame.columnconfigure(0, weight=1)
+        pcb_selection_frame.columnconfigure(1, weight=1)
+        self.wire_config_frame.columnconfigure(1, weight=1)
+        
+        # Initial UI updates
+        self._on_customer_change()
+        self._update_pcb_status()
+
+    def _on_customer_change(self, event=None):
+        """Handle customer selection change"""
+        customer = self.customer_var.get()
+        
+        # Show/hide wire configuration for LNK customers
+        if customer == 'LNK':
+            self.wire_config_frame.grid(row=5, column=0, columnspan=3, sticky='ew', pady=(10, 0))
+        else:
+            self.wire_config_frame.grid_remove()
+
+    def _on_dual_pcb_change(self):
+        """Handle dual PCB mode change"""
+        dual_pcb_enabled = self.dual_pcb_var.get()
+        
+        # Enable/disable PCB selection checkboxes
+        state = 'normal' if dual_pcb_enabled else 'disabled'
+        self.pcb1_chk.config(state=state)
+        self.pcb2_chk.config(state=state)
+        
+        if not dual_pcb_enabled:
+            # If dual PCB is disabled, disable dual serial too
+            self.dual_serial_var.set(False)
+            # Reset PCB selection to both enabled
+            self.pcb1_enabled_var.set(True)
+            self.pcb2_enabled_var.set(True)
+        
+        self._update_pcb_status()
+
+    def _on_dual_serial_change(self):
+        """Handle dual serial mode change"""
+        dual_serial_enabled = self.dual_serial_var.get()
+        
+        if dual_serial_enabled and not self.dual_pcb_var.get():
+            # Auto-enable dual PCB if dual serial is enabled
+            self.dual_pcb_var.set(True)
+            self._on_dual_pcb_change()
+        
+        self._update_pcb_status()
+
+    def _on_pcb_selection_change(self):
+        """Handle PCB selection change"""
+        pcb1_enabled = self.pcb1_enabled_var.get()
+        pcb2_enabled = self.pcb2_enabled_var.get()
+        
+        # Ensure at least one PCB is selected
+        if not pcb1_enabled and not pcb2_enabled:
+            # Re-enable the last one that was unchecked
+            self.pcb1_enabled_var.set(True)
+            self.pcb2_enabled_var.set(True)
+            messagebox.showwarning("Invalid Selection", 
+                                 "At least one PCB must be enabled for inspection.")
+        
+        self._update_pcb_status() 
+
+    def _update_pcb_status(self):
+        """Update PCB status display - Modified for new single PCB dual mode"""
+        pcb1_enabled = self.pcb1_enabled_var.get()
+        pcb2_enabled = self.pcb2_enabled_var.get()
+        
+        if pcb1_enabled and pcb2_enabled:
+            status = "Dual PCB Mode: Both PCB1 and PCB2 active"
+            color = "blue"
+        elif pcb1_enabled:
+            status = "PCB1 Only Dual Mode: PCB1 active, PCB2 marked as NG"
+            color = "orange"
+        elif pcb2_enabled:
+            status = "PCB2 Only Dual Mode: PCB2 active, PCB1 marked as NG"
+            color = "orange"
+        else:
+            status = "No PCB selected"
+            color = "red"
+        
+        self.pcb_status_var.set(status)
+        self.pcb_status_label.config(foreground=color)
+
     def on_update_click(self):
         """Called when the update button is clicked"""
         if self.on_update:
+            # Get color
             color = self.color_var.get()
             color = None if color == "None" else color
+            
+            # Get label count
             label_count = self.label_count_var.get()
             
-            self.on_update(self.project_name, color, label_count)
+            # Get customer
+            customer = self.customer_var.get()
+            
+            # Get PCB configuration
+            pcb1_enabled = self.pcb1_enabled_var.get()
+            pcb2_enabled = self.pcb2_enabled_var.get()
+            
+            # Get wire configuration (for LNK)
+            wire_config = {}
+            if customer == 'LNK':
+                required_colors = [c.strip() for c in self.required_colors_var.get().split(',')]
+                wire_config = {
+                    'required_colors': required_colors,
+                    'wire_sequence_required': self.wire_sequence_var.get()
+                }
+            
+            # Call update with all parameters
+            self.on_update(self.project_name, color, label_count, customer, 
+                         pcb1_enabled, pcb2_enabled, wire_config)
+
     
     def get_project_config(self):
         """Get current project configuration"""
         color = self.color_var.get()
         color = None if color == "None" else color
-        label_count = self.label_count_var.get()
         
-        return {
+        config = {
             'color': color,
-            'label_count': label_count
+            'label_count': self.label_count_var.get(),
+            'customer': self.customer_var.get(),
+            'dual_pcb': self.dual_pcb_var.get(),
+            'dual_serial_support': self.dual_serial_var.get(),
+            'pcb1_enabled': self.pcb1_enabled_var.get(),
+            'pcb2_enabled': self.pcb2_enabled_var.get(),
         }
+        
+        # Add wire configuration for LNK
+        if self.customer_var.get() == 'LNK':
+            required_colors = [c.strip() for c in self.required_colors_var.get().split(',')]
+            config.update({
+                'required_colors': required_colors,
+                'wire_sequence_required': self.wire_sequence_var.get()
+            })
+        
+        return config
     
     def get_project_name(self):
         """Get project name"""
@@ -189,6 +363,9 @@ class ConfigEditor(ttk.Frame):
     def __init__(self, parent, config_manager=None):
         super().__init__(parent, padding=10)
         self.parent = parent
+        self.logger = logging.getLogger(self.__class__.__name__)  # ADD
+        self.camera_frame = None
+        self._pending_project_for_camera = None
         
         if config_manager is None:
             self.config_manager = ConfigManager()
@@ -197,6 +374,16 @@ class ConfigEditor(ttk.Frame):
         
         self.create_widgets()
     
+    def attach_camera_frame(self, camera_frame):
+        """Attach CameraFrame so we can auto-configure modes."""
+        self.camera_frame = camera_frame
+        # If user already chose a project before camera was attached, apply now
+        if self._pending_project_for_camera:
+            proj = self._pending_project_for_camera
+            self.logger.info(f"Applying deferred auto-config for project: {proj}")
+            self.auto_configure_camera_processing_modes(proj)
+            self._pending_project_for_camera = None
+
     def create_widgets(self):
         """Create all widgets"""
         # Create notebook for tabs
@@ -244,6 +431,13 @@ class ConfigEditor(ttk.Frame):
         model_path_entry = ttk.Entry(model_frame, textvariable=self.model_path_var, width=40)
         model_path_entry.grid(row=0, column=1, padx=5, sticky='ew')
         ttk.Button(model_frame, text="Browse", command=self.browse_model_path).grid(row=0, column=2)
+
+        self.auto_select_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            model_frame,
+            text="Auto select model by project",
+            variable=self.auto_select_var
+        ).grid(row=0, column=3, padx=5, sticky='w')
         
         ttk.Label(model_frame, text="Confidence Threshold:").grid(row=1, column=0, sticky='w')
         self.confidence_var = tk.DoubleVar(value=model_config["confidence"])
@@ -412,7 +606,134 @@ class ConfigEditor(ttk.Frame):
         """Called when a project is selected"""
         selected_project = self.project_var.get()
         self.load_project(selected_project)
+        self.auto_select_model_for_project(selected_project)
+        # If camera_frame not yet attached, defer
+        if not self.camera_frame and not (hasattr(self.parent, 'camera_frame') and getattr(self.parent, 'camera_frame')):
+            self.logger.info(f"Camera frame not ready; deferring auto-config for {selected_project}")
+            self._pending_project_for_camera = selected_project
+            return
+        self.auto_configure_camera_processing_modes(selected_project)
+
+    def auto_configure_camera_processing_modes(self, project_name):
+        """Auto-configure camera processing modes based on selected project"""
+        try:
+            projects = self.config_manager.get_all_projects()
+            if not projects or project_name not in projects:
+                self.logger.warning(f"Project {project_name} not found for auto-config.")
+                return
+            project_config = projects[project_name]
+
+            target_cam = None
+            if self.camera_frame:
+                target_cam = self.camera_frame
+            elif hasattr(self.parent, 'camera_frame') and self.parent.camera_frame:
+                target_cam = self.parent.camera_frame
+
+            if target_cam:
+                if not hasattr(target_cam, 'auto_configure_processing_mode'):
+                    self.logger.error("CameraFrame missing auto_configure_processing_mode method.")
+                    return
+                target_cam.auto_configure_processing_mode(project_name, project_config)
+                self.logger.info(f"Auto-configured processing modes for project: {project_name}")
+            else:
+                self.logger.warning("No camera_frame attached; queuing project.")
+                self._pending_project_for_camera = project_name
+
+        except Exception as e:
+            self.logger.error(f"Error auto-configuring camera processing modes: {e}")
     
+    def publish_project_change_event(self, project_name, project_config):
+        """Publish project change event for other components to listen"""
+        try:
+            # Simple event system using parent window
+            if hasattr(self.parent, 'on_project_change'):
+                self.parent.on_project_change(project_name, project_config)
+            
+            self.logger.debug(f"Published project change event: {project_name}")
+            
+        except Exception as e:
+            self.logger.error(f"Error publishing project change event: {e}")
+
+    
+    def auto_select_model_for_project(self, project_name: str):
+        if not self.auto_select_var.get():
+            return
+        models = self.config_manager.get_all_models()
+        proj = self.config_manager.get_all_projects().get(project_name, {})
+        model_name = proj.get("model_name")
+        if model_name and model_name in models:
+            path = models[model_name]["path"]
+            if self.model_path_var.get() != path:
+                self.model_path_var.set(path)
+                return
+        # fallback to filename convention
+        super_model = f"models/{project_name}.pt"
+        if os.path.exists(super_model):
+            if self.model_path_var.get() != super_model:
+                self.model_path_var.set(super_model)
+        else:
+            # show expected path anyway
+            self.model_path_var.set(super_model)
+    
+    def get_all_models(self):
+        return self.config.get("models", {})
+
+    def add_model(self, name, path, confidence=0.5):
+        if "models" not in self.config:
+            self.config["models"] = {}
+        self.config["models"][name] = {"path": path, "confidence": confidence}
+        return self.save_config()
+
+    def get_model_for_project(self, project_name):
+        """
+        Get model configuration for a specific project
+        
+        Args:
+            project_name: Name of the project
+            
+        Returns:
+            dict: Model configuration with path and confidence
+        """
+        try:
+            # Get project configuration
+            projects = self.get_all_projects()
+            if project_name not in projects:
+                # Return default model config
+                return self.get_model_config()
+            
+            project_config = projects[project_name]
+            
+            # Check if project has explicit model name
+            model_name = project_config.get('model_name')
+            if model_name:
+                # Get model from models section
+                models = self.config.get('models', {})
+                if model_name in models:
+                    return models[model_name]
+            
+            # Check if project has direct model path
+            model_path = project_config.get('model_path')
+            if model_path:
+                return {
+                    'path': model_path,
+                    'confidence': project_config.get('confidence', 0.5)
+                }
+            
+            # Fallback: try to find model file based on project name
+            model_file = f"models/{project_name}.pt"
+            if os.path.exists(model_file):
+                return {
+                    'path': model_file,
+                    'confidence': 0.5
+                }
+            
+            # Final fallback: return default model config
+            return self.get_model_config()
+            
+        except Exception as e:
+            self.logger.error(f"Error getting model for project {project_name}: {e}")
+            return self.get_model_config()
+
     def load_project(self, project_name):
         """Load project details into the editor"""
         # Clear the frame
@@ -424,15 +745,22 @@ class ConfigEditor(ttk.Frame):
         if project_name not in projects:
             return
         
-        project = projects[project_name]
+        project_data = projects[project_name]
+
+        if self.auto_select_var.get():
+            explicit = project_data.get("model_path")
+            if explicit:
+                if self.model_path_var.get() != explicit:
+                    self.model_path_var.set(explicit)
+            else:
+                self.auto_select_model_for_project(project_name)
         
-        # Create project frame
+        # Create project frame with full project data
         available_colors = list(self.config_manager.get_all_colors().keys())
         project_frame = ProjectFrame(
             self.project_details_frame,
             project_name,
-            project["color"],
-            project["label_count"],
+            project_data,  # Pass full project data instead of individual fields
             available_colors,
             on_update=self.update_project
         )
@@ -467,14 +795,62 @@ class ConfigEditor(ttk.Frame):
         )
         color_frame.pack(fill='both', expand=True)
     
-    def update_project(self, project_name, color, label_count):
-        """Update project configuration"""
-        result = self.config_manager.update_project(project_name, color, label_count)
-        if result:
-            messagebox.showinfo("Success", f"Project '{project_name}' updated successfully.")
-        else:
-            messagebox.showerror("Error", f"Failed to update project '{project_name}'.")
-    
+    def update_project(self, project_name, color, label_count, customer, 
+                    pcb1_enabled, pcb2_enabled, wire_config=None):
+        """Update project configuration - Single PCB now uses dual_pcb=true"""
+        try:
+            # Get current project config
+            projects = self.config_manager.get_all_projects()
+            if project_name not in projects:
+                messagebox.showerror("Error", f"Project '{project_name}' not found.")
+                return
+            
+            project_config = projects[project_name].copy()
+            
+            # Update basic fields
+            project_config['color'] = color
+            project_config['label_count'] = label_count
+            project_config['customer'] = customer
+            
+            # ✅ MODIFIED PCB configuration logic - ALWAYS use dual_pcb=true for single PCB
+            project_config['pcb1_enabled'] = pcb1_enabled
+            project_config['pcb2_enabled'] = pcb2_enabled
+            
+            # ✅ NEW LOGIC: Single PCB OR dual PCB both use dual_pcb=true
+            if pcb1_enabled and pcb2_enabled:
+                # Both PCBs enabled - can use dual serial
+                project_config['dual_pcb'] = True
+                project_config['dual_serial_support'] = True  # Allow dual serial for both PCBs
+            elif pcb1_enabled or pcb2_enabled:
+                # ✅ CHANGED: Single PCB now ALWAYS uses dual_pcb=true, dual_serial=false
+                project_config['dual_pcb'] = True
+                project_config['dual_serial_support'] = False
+            else:
+                # No PCB selected (invalid) - fallback to standard
+                project_config['dual_pcb'] = False
+                project_config['dual_serial_support'] = False
+            
+            # Update wire configuration for LNK
+            if customer == 'LNK' and wire_config:
+                project_config.update(wire_config)
+            
+            # Update the project in config manager
+            result = self.config_manager.update_project_full(project_name, project_config)
+            
+            if result:
+                messagebox.showinfo("Success", f"Project '{project_name}' updated successfully.")
+                
+                # Auto-configure camera processing modes if attached
+                if hasattr(self, 'camera_frame') and self.camera_frame:
+                    self.camera_frame.auto_configure_processing_mode(project_name, project_config)
+                
+            else:
+                messagebox.showerror("Error", f"Failed to update project '{project_name}'.")
+                
+        except Exception as e:
+            self.logger.error(f"Error updating project: {e}")
+            messagebox.showerror("Error", f"Error updating project: {e}")
+                
     def update_color(self, color_name, h_range, s_range, v_range):
         """Update color configuration"""
         result = self.config_manager.update_color(color_name, h_range, s_range, v_range)

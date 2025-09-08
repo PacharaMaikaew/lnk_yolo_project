@@ -85,19 +85,131 @@ class YoloDetectionSystem:
         self.picam2.set_controls({"AfMode": 2})  # 0=Manual, 1=Auto, 2=Continuous
         self.picam2.start()
     
-    def _load_model(self):
-        """Load the YOLO model"""
+    def _load_model(self, force=False):
+        """Load the YOLO model safely."""
         model_config = self.config_manager.get_model_config()
-        if os.path.exists(model_config["path"]):
-            self.model = YOLO(model_config["path"])
-        else:
+        path = model_config.get("path", "")
+        self.confidence_threshold = model_config.get("confidence", 0.5)
+        if not path or not os.path.exists(path):
+            self.logger.error(f"Model file not found: {path}")
             self.model = None
-        self.confidence_threshold = model_config["confidence"]
+            return False
+        if getattr(self, "model_path_loaded", None) == path and self.model and not force:
+            return True
+        try:
+            self.logger.info(f"Loading YOLO model: {path}")
+            self.model = YOLO(path)
+            self.model_path_loaded = path
+            return True
+        except Exception as e:
+            self.logger.error(f"Failed to load model: {e}")
+            self.model = None
+            self.model_path_loaded = None
+            return False
+        
+    def ensure_model_ready(self):
+        """Ensure model is loaded before inference."""
+        if self.model is None:
+            self._load_model()
+        return self.model is not None
     
     def enable_debug_mode(self):
         """Enable debug mode with additional visualization"""
         self.debug_mode = True
     
+    def run_detection_on_image(self, image, model_name=None):
+        """
+        Run YOLO detection on a given image
+        
+        Args:
+            image: Input image (numpy array)
+            model_name: Optional model name to use (will load if different from current)
+            
+        Returns:
+            dict: Detection results with detected_objects, detected_counts, total_objects
+        """
+        try:
+            # Use specified model or current model
+            if model_name and hasattr(self, 'model_path_loaded'):
+                # Check if we need to switch models
+                model_config = self.config_manager.get_model_for_project(model_name)
+                if model_config and model_config.get('path'):
+                    desired_path = model_config['path']
+                    if getattr(self, 'model_path_loaded', None) != desired_path:
+                        try:
+                            self.logger.info(f"Switching model for detection: {desired_path}")
+                            self.model = YOLO(desired_path)
+                            self.model_path_loaded = desired_path
+                            self.confidence_threshold = model_config.get('confidence', 0.5)
+                        except Exception as e:
+                            self.logger.error(f"Failed to load model {desired_path}: {e}")
+                            # Continue with current model
+            
+            # Ensure model is ready
+            if not self.ensure_model_ready():
+                self.logger.error("Model not ready for detection")
+                return {
+                    'detected_objects': [],
+                    'detected_counts': {},
+                    'total_objects': 0
+                }
+            
+            # Run detection
+            results = self.model(image, conf=self.confidence_threshold)
+            
+            if not results:
+                return {
+                    'detected_objects': [],
+                    'detected_counts': {},
+                    'total_objects': 0
+                }
+            
+            # Extract detection data
+            detected_objects = []
+            detected_counts = {}
+            
+            for result in results:
+                boxes = result.boxes
+                if boxes is not None:
+                    for i, box in enumerate(boxes):
+                        # Get class info
+                        class_id = int(box.cls[0])
+                        class_name = self.model.names[class_id] if class_id in self.model.names else f"Class_{class_id}"
+                        confidence = float(box.conf[0])
+                        
+                        # Get bounding box coordinates
+                        x1, y1, x2, y2 = box.xyxy[0].tolist()
+                        
+                        # Create detection object
+                        detection_obj = {
+                            'class_id': class_id,
+                            'class_name': class_name,
+                            'confidence': confidence,
+                            'bbox': [x1, y1, x2, y2],
+                            'center': [(x1 + x2) / 2, (y1 + y2) / 2]
+                        }
+                        
+                        detected_objects.append(detection_obj)
+                        
+                        # Count detections by class
+                        detected_counts[class_name] = detected_counts.get(class_name, 0) + 1
+            
+            self.logger.info(f"Detection completed: {len(detected_objects)} objects found")
+            
+            return {
+                'detected_objects': detected_objects,
+                'detected_counts': detected_counts,
+                'total_objects': len(detected_objects)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error running detection on image: {e}")
+            return {
+                'detected_objects': [],
+                'detected_counts': {},
+                'total_objects': 0
+            }
+
     def process_dual_pcb_standard_detection_with_mapping(self, full_image, scan_results, project_config):
         """Process dual PCB standard detection with serial mapping"""
         try:
@@ -353,12 +465,16 @@ class YoloDetectionSystem:
     def process_single_pcb_area_with_prediction(self, full_image, coords, pcb_name, barcode_data, project, project_config):
         """
         Process a single PCB area - crop, resize และ run YOLO prediction
-        ยึดตามโครงสร้าง _process_wire_detection_area_enhanced เดิม
+        ปรับปรุงการวาดกรอบตามผลการตรวจสอบ
         """
         try:
+            if not self.ensure_model_ready():
+                self.logger.error(f"Skipping {pcb_name}: model not loaded")
+                return None
+                
             x, y, w, h = coords
             
-            # Validate coordinates (ยึดตาม _process_wire_detection_area_enhanced)
+            # Validate coordinates
             img_height, img_width = full_image.shape[:2]
             x = max(0, min(x, img_width - 1))
             y = max(0, min(y, img_height - 1))
@@ -369,20 +485,20 @@ class YoloDetectionSystem:
                 self.logger.error(f"Invalid crop coordinates for {pcb_name}: x={x},y={y},w={w},h={h}")
                 return None
             
-            # Step 1: Use PCBCropper to crop and resize (แยก responsibility)
+            # Step 1: Use PCBCropper to crop and resize
             original_crop, resized_crop = self.pcb_cropper.crop_and_resize_pcb(full_image, coords)
             
             if original_crop is None or resized_crop is None:
                 self.logger.error(f"Failed to crop/resize {pcb_name} area")
                 return None
             
-            # Step 2: Run YOLO prediction (detector ทำหน้าที่ prediction)
+            # Step 2: Run YOLO prediction
             results = list(self.model(resized_crop, stream=True, conf=self.confidence_threshold))
             
-            # Step 3: Process detection results (ยึดตามโครงสร้างเดิม)
+            # Step 3: Process detection results
             detected_objects = []
             detected_counts = {}
-            color_positions = {}  # สำหรับ wire detection
+            color_positions = {}
             detected_colors = []
             
             # Create annotated image copy
@@ -393,7 +509,7 @@ class YoloDetectionSystem:
                     for box in r.boxes:
                         class_id = int(box.cls[0])
                         
-                        # Get class name (ยึดตามโครงสร้างเดิม)
+                        # Get class name
                         if class_id < len(self.model.names):
                             class_name = self.model.names[class_id]
                         else:
@@ -419,26 +535,24 @@ class YoloDetectionSystem:
                         else:
                             detected_counts[class_name] = 1
                         
-                        # Store for wire detection (ใช้ wire_expected_order เดิม)
+                        # Store for wire detection
                         detected_colors.append(class_name)
                         if class_name in self.wire_expected_order:
                             color_positions[class_name] = (x1, y1, x2, y2)
                             self.logger.debug(f"{pcb_name} - {class_name} at position x1={x1}")
                         
-                        # Draw bounding box (ยึดตามโครงสร้างเดิม)
-                        color = (0, 255, 0)  # Green default
-                        cv2.rectangle(annotated_image, (x1, y1), (x2, y2), color, 2)
+                        # ✅ วาดกรอบเริ่มต้น (สีเทา) ก่อนการตรวจสอบ
+                        cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (128, 128, 128), 2)
                         cv2.putText(annotated_image, f"{class_name}: {confidence:.2f}", 
-                                (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                                (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (128, 128, 128), 1)
             
-            # Step 4: Validate wire sequence (ใช้ logic เดิมจาก _process_wire_detection_area_enhanced)
+            # Step 4: Validate wire sequence
             wire_validation = self.validate_wire_sequence_for_pcb_area(color_positions, pcb_name)
             
-            # Update bounding box colors if wire sequence is incorrect
-            if not wire_validation.get('sequence_correct', True):
-                self.draw_incorrect_sequence_markers_on_image(annotated_image, color_positions, wire_validation)
+            # ✅ Step 5: วาดกรอบสีตามผลการตรวจสอบ (แทนที่กรอบเทาเดิม)
+            self.draw_incorrect_sequence_markers_on_image(annotated_image, color_positions, wire_validation)
             
-            # Step 5: Create result object (ยึดตามโครงสร้าง _process_wire_detection_area_enhanced)
+            # Step 6: Create result object
             result = {
                 'pcb_name': pcb_name,
                 'barcode': barcode_data,
@@ -454,7 +568,7 @@ class YoloDetectionSystem:
                 'timestamp': datetime.datetime.now().isoformat(),
                 'crop_coordinates': coords,
                 
-                # Wire detection specific (ยึดตามโครงสร้างเดิม)
+                # Wire detection specific
                 'detected_colors': detected_colors,
                 'color_positions': color_positions,
                 'wire_validation': wire_validation,
@@ -475,7 +589,12 @@ class YoloDetectionSystem:
 
     def validate_wire_sequence_for_pcb_area(self, color_positions, pcb_name):
         """
-        ตรวจสอบลำดับสายสำหรับ PCB area - ตรวจสอบจำนวนสีก่อน (ต้องมี 4 สี) และเช็คเป็นคู่
+        ตรวจสอบลำดับสายสำหรับ PCB area - ตรวจสอบตำแหน่ง x ของแต่ละสี
+        Logic: Red < Yellow < Grey < Purple (จากซ้ายไปขวา)
+        1. Red wire ต้องน้อยกว่าสายทุกสี
+        2. Yellow > Red แต่ < Grey, Purple
+        3. Grey > Yellow และ Grey > Red แต่ < Purple  
+        4. Purple ต้องมากกว่าสายทุกสี
         """
         try:
             # ใช้ wire_expected_order ที่มีอยู่แล้ว
@@ -535,8 +654,8 @@ class YoloDetectionSystem:
                     'all_colors_detected': False
                 }
             
-            # ✅ มีครบ 4 สีแล้ว - ตรวจสอบลำดับแบบเป็นคู่
-            self.logger.info(f"{pcb_name}: All 4 colors detected, checking sequence in pairs...")
+            # ✅ มีครบ 4 สีแล้ว - ตรวจสอบลำดับตามกฎใหม่
+            self.logger.info(f"{pcb_name}: All 4 colors detected, checking sequence...")
             
             try:
                 red_x1 = color_positions["Red"][0]
@@ -564,68 +683,92 @@ class YoloDetectionSystem:
                         'all_colors_detected': False
                     }
                 
-                # ✅ ตรวจสอบลำดับเป็นคู่
-                pair_checks = []
-                failed_pairs = []
+                # ✅ ตรวจสอบลำดับตามกฎใหม่
+                validation_checks = []
+                failed_checks = []
                 
-                # 1. Red < Yellow
-                red_yellow_ok = red_x1 < yellow_x1
-                pair_checks.append(('Red < Yellow', red_yellow_ok, f"Red({red_x1}) < Yellow({yellow_x1})"))
-                if not red_yellow_ok:
-                    failed_pairs.append('Red < Yellow')
+                # 1. Red wire ต้องน้อยกว่าสายทุกสี (Red < Yellow, Grey, Purple)
+                red_less_than_yellow = red_x1 < yellow_x1
+                red_less_than_grey = red_x1 < grey_x1
+                red_less_than_purple = red_x1 < purple_x1
                 
-                # 2. Yellow < Grey
-                yellow_grey_ok = yellow_x1 < grey_x1
-                pair_checks.append(('Yellow < Grey', yellow_grey_ok, f"Yellow({yellow_x1}) < Grey({grey_x1})"))
-                if not yellow_grey_ok:
-                    failed_pairs.append('Yellow < Grey')
+                validation_checks.append(('Red < Yellow', red_less_than_yellow, f"Red({red_x1}) < Yellow({yellow_x1})"))
+                validation_checks.append(('Red < Grey', red_less_than_grey, f"Red({red_x1}) < Grey({grey_x1})"))
+                validation_checks.append(('Red < Purple', red_less_than_purple, f"Red({red_x1}) < Purple({purple_x1})"))
                 
-                # 3. Grey < Purple
-                grey_purple_ok = grey_x1 < purple_x1
-                pair_checks.append(('Grey < Purple', grey_purple_ok, f"Grey({grey_x1}) < Purple({purple_x1})"))
-                if not grey_purple_ok:
-                    failed_pairs.append('Grey < Purple')
+                if not red_less_than_yellow:
+                    failed_checks.append('Red < Yellow')
+                if not red_less_than_grey:
+                    failed_checks.append('Red < Grey')
+                if not red_less_than_purple:
+                    failed_checks.append('Red < Purple')
                 
-                # ✅ ตรวจสอบว่า Purple มากกว่าทุกเส้น
-                purple_checks = []
-                purple_failed = []
+                # 2. Yellow > Red แต่ < Grey, Purple
+                yellow_greater_than_red = yellow_x1 > red_x1
+                yellow_less_than_grey = yellow_x1 < grey_x1
+                yellow_less_than_purple = yellow_x1 < purple_x1
                 
-                # Purple > Red
-                purple_red_ok = purple_x1 > red_x1
-                purple_checks.append(('Purple > Red', purple_red_ok, f"Purple({purple_x1}) > Red({red_x1})"))
-                if not purple_red_ok:
-                    purple_failed.append('Purple > Red')
+                validation_checks.append(('Yellow > Red', yellow_greater_than_red, f"Yellow({yellow_x1}) > Red({red_x1})"))
+                validation_checks.append(('Yellow < Grey', yellow_less_than_grey, f"Yellow({yellow_x1}) < Grey({grey_x1})"))
+                validation_checks.append(('Yellow < Purple', yellow_less_than_purple, f"Yellow({yellow_x1}) < Purple({purple_x1})"))
                 
-                # Purple > Yellow
-                purple_yellow_ok = purple_x1 > yellow_x1
-                purple_checks.append(('Purple > Yellow', purple_yellow_ok, f"Purple({purple_x1}) > Yellow({yellow_x1})"))
-                if not purple_yellow_ok:
-                    purple_failed.append('Purple > Yellow')
+                if not yellow_greater_than_red:
+                    failed_checks.append('Yellow > Red')
+                if not yellow_less_than_grey:
+                    failed_checks.append('Yellow < Grey')
+                if not yellow_less_than_purple:
+                    failed_checks.append('Yellow < Purple')
                 
-                # Purple > Grey
-                purple_grey_ok = purple_x1 > grey_x1
-                purple_checks.append(('Purple > Grey', purple_grey_ok, f"Purple({purple_x1}) > Grey({grey_x1})"))
-                if not purple_grey_ok:
-                    purple_failed.append('Purple > Grey')
+                # 3. Grey > Yellow และ Grey > Red แต่ < Purple
+                grey_greater_than_yellow = grey_x1 > yellow_x1
+                grey_greater_than_red = grey_x1 > red_x1
+                grey_less_than_purple = grey_x1 < purple_x1
+                
+                validation_checks.append(('Grey > Yellow', grey_greater_than_yellow, f"Grey({grey_x1}) > Yellow({yellow_x1})"))
+                validation_checks.append(('Grey > Red', grey_greater_than_red, f"Grey({grey_x1}) > Red({red_x1})"))
+                validation_checks.append(('Grey < Purple', grey_less_than_purple, f"Grey({grey_x1}) < Purple({purple_x1})"))
+                
+                if not grey_greater_than_yellow:
+                    failed_checks.append('Grey > Yellow')
+                if not grey_greater_than_red:
+                    failed_checks.append('Grey > Red')
+                if not grey_less_than_purple:
+                    failed_checks.append('Grey < Purple')
+                
+                # 4. Purple ต้องมากกว่าสายทุกสี (Purple > Red, Yellow, Grey)
+                purple_greater_than_red = purple_x1 > red_x1
+                purple_greater_than_yellow = purple_x1 > yellow_x1
+                purple_greater_than_grey = purple_x1 > grey_x1
+                
+                validation_checks.append(('Purple > Red', purple_greater_than_red, f"Purple({purple_x1}) > Red({red_x1})"))
+                validation_checks.append(('Purple > Yellow', purple_greater_than_yellow, f"Purple({purple_x1}) > Yellow({yellow_x1})"))
+                validation_checks.append(('Purple > Grey', purple_greater_than_grey, f"Purple({purple_x1}) > Grey({grey_x1})"))
+                
+                if not purple_greater_than_red:
+                    failed_checks.append('Purple > Red')
+                if not purple_greater_than_yellow:
+                    failed_checks.append('Purple > Yellow')
+                if not purple_greater_than_grey:
+                    failed_checks.append('Purple > Grey')
                 
                 # ✅ รวมผลการตรวจสอบ
-                all_pairs_ok = all(check[1] for check in pair_checks)
-                all_purple_ok = all(check[1] for check in purple_checks)
-                correct_order = all_pairs_ok and all_purple_ok
+                all_checks_passed = all(check[1] for check in validation_checks)
+                correct_order = all_checks_passed
                 
                 # Log ผลการตรวจสอบ
                 if correct_order:
                     self.logger.info(f"{pcb_name}: Wire sequence OK")
-                    self.logger.info(f"  Pair checks: {[f'{check[0]}={check[1]}' for check in pair_checks]}")
-                    self.logger.info(f"  Purple checks: {[f'{check[0]}={check[1]}' for check in purple_checks]}")
+                    self.logger.info(f"  All validation checks passed")
                     self.logger.info(f"  Positions: Red({red_x1}) < Yellow({yellow_x1}) < Grey({grey_x1}) < Purple({purple_x1})")
                 else:
                     self.logger.warning(f"{pcb_name}: Wire sequence NG")
-                    if failed_pairs:
-                        self.logger.warning(f"  Failed pair checks: {failed_pairs}")
-                    if purple_failed:
-                        self.logger.warning(f"  Failed purple checks: {purple_failed}")
+                    self.logger.warning(f"  Failed checks: {failed_checks}")
                     self.logger.warning(f"  Positions: Red({red_x1}), Yellow({yellow_x1}), Grey({grey_x1}), Purple({purple_x1})")
+                    
+                    # Log รายละเอียดการตรวจสอบที่ล้มเหลว
+                    for check_name, check_result, check_description in validation_checks:
+                        if not check_result:
+                            self.logger.warning(f"    FAILED: {check_name} - {check_description}")
                 
                 return {
                     'sequence_correct': correct_order,
@@ -644,45 +787,84 @@ class YoloDetectionSystem:
                     'expected_order': 'Red < Yellow < Grey < Purple',
                     'actual_order': f"Red({red_x1}) < Yellow({yellow_x1}) < Grey({grey_x1}) < Purple({purple_x1})",
                     
-                    # ✅ เพิ่มรายละเอียดการตรวจสอบแบบคู่
-                    'pair_checks': {
-                        'red_yellow': {
-                            'valid': red_yellow_ok,
-                            'description': f"Red({red_x1}) < Yellow({yellow_x1})",
-                            'result': red_yellow_ok
+                    # ✅ รายละเอียดการตรวจสอบแต่ละกฎ
+                    'validation_checks': {
+                        # กฎที่ 1: Red < ทุกสี
+                        'red_checks': {
+                            'red_less_than_yellow': {
+                                'valid': red_less_than_yellow,
+                                'description': f"Red({red_x1}) < Yellow({yellow_x1})",
+                                'result': red_less_than_yellow
+                            },
+                            'red_less_than_grey': {
+                                'valid': red_less_than_grey,
+                                'description': f"Red({red_x1}) < Grey({grey_x1})",
+                                'result': red_less_than_grey
+                            },
+                            'red_less_than_purple': {
+                                'valid': red_less_than_purple,
+                                'description': f"Red({red_x1}) < Purple({purple_x1})",
+                                'result': red_less_than_purple
+                            }
                         },
-                        'yellow_grey': {
-                            'valid': yellow_grey_ok,
-                            'description': f"Yellow({yellow_x1}) < Grey({grey_x1})",
-                            'result': yellow_grey_ok
+                        # กฎที่ 2: Yellow > Red แต่ < Grey, Purple
+                        'yellow_checks': {
+                            'yellow_greater_than_red': {
+                                'valid': yellow_greater_than_red,
+                                'description': f"Yellow({yellow_x1}) > Red({red_x1})",
+                                'result': yellow_greater_than_red
+                            },
+                            'yellow_less_than_grey': {
+                                'valid': yellow_less_than_grey,
+                                'description': f"Yellow({yellow_x1}) < Grey({grey_x1})",
+                                'result': yellow_less_than_grey
+                            },
+                            'yellow_less_than_purple': {
+                                'valid': yellow_less_than_purple,
+                                'description': f"Yellow({yellow_x1}) < Purple({purple_x1})",
+                                'result': yellow_less_than_purple
+                            }
                         },
-                        'grey_purple': {
-                            'valid': grey_purple_ok,
-                            'description': f"Grey({grey_x1}) < Purple({purple_x1})",
-                            'result': grey_purple_ok
+                        # กฎที่ 3: Grey > Yellow, Red แต่ < Purple
+                        'grey_checks': {
+                            'grey_greater_than_yellow': {
+                                'valid': grey_greater_than_yellow,
+                                'description': f"Grey({grey_x1}) > Yellow({yellow_x1})",
+                                'result': grey_greater_than_yellow
+                            },
+                            'grey_greater_than_red': {
+                                'valid': grey_greater_than_red,
+                                'description': f"Grey({grey_x1}) > Red({red_x1})",
+                                'result': grey_greater_than_red
+                            },
+                            'grey_less_than_purple': {
+                                'valid': grey_less_than_purple,
+                                'description': f"Grey({grey_x1}) < Purple({purple_x1})",
+                                'result': grey_less_than_purple
+                            }
+                        },
+                        # กฎที่ 4: Purple > ทุกสี
+                        'purple_checks': {
+                            'purple_greater_than_red': {
+                                'valid': purple_greater_than_red,
+                                'description': f"Purple({purple_x1}) > Red({red_x1})",
+                                'result': purple_greater_than_red
+                            },
+                            'purple_greater_than_yellow': {
+                                'valid': purple_greater_than_yellow,
+                                'description': f"Purple({purple_x1}) > Yellow({yellow_x1})",
+                                'result': purple_greater_than_yellow
+                            },
+                            'purple_greater_than_grey': {
+                                'valid': purple_greater_than_grey,
+                                'description': f"Purple({purple_x1}) > Grey({grey_x1})",
+                                'result': purple_greater_than_grey
+                            }
                         }
                     },
-                    'purple_checks': {
-                        'purple_red': {
-                            'valid': purple_red_ok,
-                            'description': f"Purple({purple_x1}) > Red({red_x1})",
-                            'result': purple_red_ok
-                        },
-                        'purple_yellow': {
-                            'valid': purple_yellow_ok,
-                            'description': f"Purple({purple_x1}) > Yellow({yellow_x1})",
-                            'result': purple_yellow_ok
-                        },
-                        'purple_grey': {
-                            'valid': purple_grey_ok,
-                            'description': f"Purple({purple_x1}) > Grey({grey_x1})",
-                            'result': purple_grey_ok
-                        }
-                    },
-                    'failed_pairs': failed_pairs,
-                    'failed_purple_checks': purple_failed,
-                    'all_pairs_valid': all_pairs_ok,
-                    'all_purple_valid': all_purple_ok,
+                    
+                    'failed_checks': failed_checks,
+                    'all_checks_passed': all_checks_passed,
                     
                     'has_red': True,
                     'has_yellow': True,
@@ -728,26 +910,90 @@ class YoloDetectionSystem:
             }    
 
     def draw_incorrect_sequence_markers_on_image(self, annotated_image, color_positions, wire_validation):
-        """วาดเครื่องหมายสีแดงสำหรับสายที่อยู่ผิดตำแหน่ง - ยึดตาม logic เดิม"""
+        """วาดกรอบสีตามผลการตรวจสอบ - เขียวสำหรับถูก แดงสำหรับผิด"""
         try:
-            if wire_validation['sequence_correct']:
-                return  # ถ้าลำดับถูกต้องแล้ว ไม่ต้องวาดอะไร
+            # ✅ แก้ไขใหม่: วาดกรอบตามผลการตรวจสอบแต่ละสี
+            validation_checks = wire_validation.get('validation_checks', {})
             
-            # วาดกรอบแดงสำหรับสายทั้งหมดถ้าลำดับผิด (ยึดตาม logic เดิม)
+            # ตรวจสอบและวาดกรอบสำหรับแต่ละสี
             for color_name, (x1, y1, x2, y2) in color_positions.items():
-                # วาดกรอบแดงทับ
-                cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 0, 255), 3)
+                color_is_correct = True
+                failed_rules = []
                 
-                # เพิ่มข้อความ "Wrong Order"
-                cv2.putText(annotated_image, "Wrong Order", (x1, y2 + 20), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
+                # ตรวจสอบ Red wire
+                if color_name == "Red":
+                    red_checks = validation_checks.get('red_checks', {})
+                    for rule_name, rule_data in red_checks.items():
+                        if not rule_data.get('valid', False):
+                            color_is_correct = False
+                            failed_rules.append(rule_name)
+                
+                # ตรวจสอบ Yellow wire
+                elif color_name == "Yellow":
+                    yellow_checks = validation_checks.get('yellow_checks', {})
+                    for rule_name, rule_data in yellow_checks.items():
+                        if not rule_data.get('valid', False):
+                            color_is_correct = False
+                            failed_rules.append(rule_name)
+                
+                # ตรวจสอบ Grey wire
+                elif color_name in ["Grey", "Gray"]:
+                    grey_checks = validation_checks.get('grey_checks', {})
+                    for rule_name, rule_data in grey_checks.items():
+                        if not rule_data.get('valid', False):
+                            color_is_correct = False
+                            failed_rules.append(rule_name)
+                
+                # ตรวจสอบ Purple wire
+                elif color_name == "Purple":
+                    purple_checks = validation_checks.get('purple_checks', {})
+                    for rule_name, rule_data in purple_checks.items():
+                        if not rule_data.get('valid', False):
+                            color_is_correct = False
+                            failed_rules.append(rule_name)
+                
+                # วาดกรอบตามผลการตรวจสอบ
+                if color_is_correct:
+                    # ✅ เขียว = ถูกต้อง
+                    box_color = (0, 255, 0)  # Green
+                    status_text = "OK"
+                    text_color = (0, 255, 0)
+                else:
+                    # ❌ แดง = ผิด
+                    box_color = (0, 0, 255)  # Red
+                    status_text = "NG"
+                    text_color = (0, 0, 255)
+                
+                # วาดกรอบ (หนา 3 pixel)
+                cv2.rectangle(annotated_image, (x1, y1), (x2, y2), box_color, 3)
+                
+                # วาดป้ายสถานะ
+                cv2.putText(annotated_image, f"{color_name}: {status_text}", 
+                        (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, text_color, 2)
+                
+                # ถ้าผิด แสดงรายละเอียดข้อผิดพลาด
+                if not color_is_correct and failed_rules:
+                    error_text = f"Failed: {len(failed_rules)} rules"
+                    cv2.putText(annotated_image, error_text, (x1, y2 + 20), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 255), 1)
             
-            # เพิ่มข้อความ status ที่มุมบน
-            cv2.putText(annotated_image, "Wire Sequence: NG", (10, 30), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            # เพิ่มข้อความ status รวมที่มุมบน
+            overall_status = wire_validation.get('sequence_correct', False)
+            if overall_status:
+                cv2.putText(annotated_image, "Wire Sequence: OK", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            else:
+                cv2.putText(annotated_image, "Wire Sequence: NG", (10, 30), 
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                
+                # แสดงจำนวนการตรวจสอบที่ล้มเหลว
+                failed_checks = wire_validation.get('failed_checks', [])
+                if failed_checks:
+                    cv2.putText(annotated_image, f"Failed: {len(failed_checks)} checks", (10, 60), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
             
         except Exception as e:
-            self.logger.error(f"Error drawing incorrect sequence markers: {e}")
+            self.logger.error(f"Error drawing sequence markers: {e}")
 
     def combine_dual_pcb_results_with_mapping(self, pcb_results, pcb_mapping):
         """
@@ -979,8 +1225,232 @@ class YoloDetectionSystem:
             self.logger.error(f"Error combining standard detection results with mapping: {e}")
             return None
         
+    # def _process_wire_detection_area_enhanced(self, frame, crop_coords, area_name, barcode_data):
+    #     """Enhanced wire detection processing for dual PCB"""
+    #     try:
+    #         # ใช้ PCBCropper สำหรับ crop และ resize
+    #         pcb_name = area_name.lower()
+            
+    #         # ตั้งค่า coordinates ชั่วคราว
+    #         original_coords = self.pcb_cropper.get_pcb_crop_coordinates(pcb_name)
+    #         self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, crop_coords)
+            
+    #         # Crop และ resize
+    #         resized = self.pcb_cropper.crop_and_resize_pcb(frame, pcb_name)
+            
+    #         # Also get the original crop (without resize) for display
+    #         original_crop = self.pcb_cropper.crop_pcb_area(frame, pcb_name)
+            
+    #         # คืนค่า coordinates เดิม
+    #         if original_coords:
+    #             self.pcb_cropper.set_pcb_crop_coordinates(pcb_name, original_coords)
+            
+    #         if resized is None:
+    #             raise Exception(f"Failed to crop and resize {area_name}")
+            
+    #         # Predict with YOLO
+    #         results = list(self.model(resized, stream=True, conf=self.confidence_threshold))
+            
+    #         # รับ class สีจาก YOLO และตรวจสอบลำดับ
+    #         color_x1 = {}
+    #         detected_colors = []
+    #         detected_objects = []
+    #         detected_counts = {}
+            
+    #         # Create annotated image for display
+    #         annotated_image = resized.copy()
+            
+    #         # Get crop coordinates for drawing on original frame
+    #         x, y, w, h = crop_coords
+    #         height, width = frame.shape[:2]
+            
+    #         # ปรับพิกัดให้อยู่ในขอบเขตของภาพ
+    #         x = max(0, min(x, width-1))
+    #         y = max(0, min(y, height-1))
+    #         w = min(w, width-x)
+    #         h = min(h, height-y)
+            
+    #         for r in results:
+    #             if r.boxes is not None:
+    #                 for box in r.boxes:
+    #                     class_id = int(box.cls[0])
+                        
+    #                     # ตรวจสอบว่า class_id อยู่ใน model.names หรือไม่
+    #                     if class_id < len(self.model.names):
+    #                         class_name = self.model.names[class_id]
+    #                     else:
+    #                         # ใช้ index_to_class แทน
+    #                         class_name = self.index_to_class.get(class_id, f"Unknown_{class_id}")
+                        
+    #                     confidence = float(box.conf[0])
+    #                     x1, y1, x2, y2 = map(int, box.xyxy[0])
+                        
+    #                     self.logger.debug(f"{area_name} - Class ID: {class_id}, Name: {class_name}, x1: {x1}, y1: {y1}, conf: {confidence:.2f}")
+                        
+    #                     detected_colors.append(class_name)
+    #                     color_x1[class_name] = (x1, y1, x2, y2)
+                        
+    #                     # เก็บข้อมูล object
+    #                     detected_objects.append({
+    #                         'class_name': class_name,
+    #                         'confidence': confidence,
+    #                         'coordinates': (x1, y1, x2, y2)
+    #                     })
+                        
+    #                     # นับจำนวน
+    #                     if class_name in detected_counts:
+    #                         detected_counts[class_name] += 1
+    #                     else:
+    #                         detected_counts[class_name] = 1
+                        
+    #                     # วาดกรอบบนภาพที่ resize แล้ว
+    #                     cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+    #                     cv2.putText(annotated_image, f"{class_name}: {confidence:.2f}", 
+    #                             (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                        
+    #                     # วาดกรอบบนภาพต้นฉบับ
+    #                     orig_x1 = x + int(x1 * w / 240)
+    #                     orig_y1 = y + int(y1 * h / 240)
+    #                     orig_x2 = x + int(x2 * w / 240)
+    #                     orig_y2 = y + int(y2 * h / 240)
+                        
+    #                     cv2.rectangle(frame, (orig_x1, orig_y1), (orig_x2, orig_y2), (255,255,255), 2)
+    #                     cv2.putText(frame, class_name, (orig_x1, orig_y1-10), 
+    #                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255,255,255), 2)
+
+    #         self.logger.info(f"{area_name} - Detected colors with positions: {color_x1}")
+            
+    #         # ตรวจสอบว่ามีครบ 4 สี และเรียงลำดับ Red Yellow Grey Purple
+    #         has_all_colors = all(color in color_x1 for color in self.wire_expected_order)
+    #         correct_order = False
+    #         order_valid = False  # เริ่มต้นเป็น False
+            
+    #         if has_all_colors:
+    #             try:
+    #                 # ตรวจสอบลำดับ x1: Red < Yellow < Grey < Purple
+    #                 red_x1 = color_x1["Red"][0]
+    #                 yellow_x1 = color_x1["Yellow"][0]
+    #                 # Handle both "Grey" and "Gray" spellings
+    #                 grey_x1 = color_x1.get("Grey", color_x1.get("Gray", (float('inf'), 0, 0, 0)))[0]
+    #                 purple_x1 = color_x1["Purple"][0]
+                    
+    #                 # Check if Grey/Gray was found
+    #                 if grey_x1 == float('inf'):
+    #                     self.logger.warning(f"{area_name}: Grey/Gray color not found in detection")
+    #                     correct_order = False
+    #                     order_valid = False
+    #                 else:
+    #                     # Check correct sequence: Red < Yellow < Grey < Purple
+    #                     if red_x1 < yellow_x1 < grey_x1 < purple_x1:
+    #                         correct_order = True
+    #                         order_valid = True
+    #                         self.logger.info(f"{area_name}: Wire colors in correct order - Red({red_x1}) < Yellow({yellow_x1}) < Grey({grey_x1}) < Purple({purple_x1})")
+    #                     else:
+    #                         correct_order = False
+    #                         order_valid = False
+    #                         self.logger.warning(f"{area_name}: Wire colors order incorrect - Red({red_x1}), Yellow({yellow_x1}), Grey({grey_x1}), Purple({purple_x1})")
+                            
+    #                         # วาดกรอบผิดปกติ (สีแดง) เฉพาะสีที่ผิดลำดับ
+    #                         order_list = [("Red", red_x1), ("Yellow", yellow_x1), ("Grey", grey_x1), ("Purple", purple_x1)]
+    #                         for idx in range(1, len(order_list)):
+    #                             if order_list[idx-1][1] >= order_list[idx][1]:
+    #                                 cname = order_list[idx][0]
+    #                                 if cname in color_x1:
+    #                                     x1_err, y1_err, x2_err, y2_err = color_x1[cname]
+                                        
+    #                                     # วาดกรอบแดงบนภาพ resize
+    #                                     cv2.rectangle(annotated_image, (x1_err, y1_err), (x2_err, y2_err), (0,0,255), 3)
+    #                                     cv2.putText(annotated_image, f"Wrong: {cname}", (x1_err, y2_err+20), 
+    #                                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+                                        
+    #                                     # วาดกรอบแดงบนภาพต้นฉบับ
+    #                                     orig_x1 = x + int(x1_err * w / 240)
+    #                                     orig_y1 = y + int(y1_err * h / 240)
+    #                                     orig_x2 = x + int(x2_err * w / 240)
+    #                                     orig_y2 = y + int(y2_err * h / 240)
+    #                                     cv2.rectangle(frame, (orig_x1, orig_y1), (orig_x2, orig_y2), (0,0,255), 3)
+    #                                     cv2.putText(frame, f"Wrong: {cname}", (orig_x1, orig_y2+20), 
+    #                                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
+                                        
+    #             except KeyError as ke:
+    #                 self.logger.error(f"Missing color in detection for {area_name}: {ke}")
+    #                 order_valid = False
+    #                 correct_order = False
+    #         else:
+    #             order_valid = False
+    #             missing_colors = [color for color in self.wire_expected_order if color not in color_x1]
+    #             self.logger.warning(f"{area_name}: Missing wire colors: {missing_colors}")
+
+    #         # แสดงผลสถานะบน frame พร้อม barcode
+    #         status_y = y - 20 if y > 30 else y + h + 30
+    #         if correct_order and has_all_colors:
+    #             cv2.putText(frame, f"{area_name}: OK ({barcode_data})", (x, status_y), 
+    #                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,0), 2)
+    #         else:
+    #             cv2.putText(frame, f"{area_name}: NG ({barcode_data})", (x, status_y), 
+    #                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
+
+    #         return {
+    #             "pcb_name": area_name,
+    #             "barcode": barcode_data,
+    #             "detected_objects": detected_objects,
+    #             "detected_counts": detected_counts,
+    #             "processed_image": annotated_image,  # ภาพที่มี bounding boxes
+    #             "original_crop": original_crop,      # ภาพ crop ต้นฉบับ (ไม่มี resize)
+    #             "resized_crop": resized,            # ภาพที่ resize แล้วสำหรับ inference
+    #             "total_objects": len(detected_objects),
+    #             "timestamp": datetime.datetime.now().isoformat(),
+    #             "crop_coordinates": crop_coords,
+                
+    #             # Wire detection specific
+    #             "detected_colors": detected_colors,
+    #             "has_all_colors": has_all_colors,
+    #             "correct_order": correct_order,
+    #             "order_valid": order_valid,  # This is the key field for validation
+    #             "color_positions": color_x1,
+    #             "wire_validation": {
+    #                 "has_red": "Red" in color_x1,
+    #                 "has_yellow": "Yellow" in color_x1,
+    #                 "has_grey": "Grey" in color_x1 or "Gray" in color_x1,
+    #                 "has_purple": "Purple" in color_x1,
+    #                 "sequence_correct": correct_order,
+    #                 "all_colors_detected": has_all_colors
+    #             }
+    #         }
+            
+    #     except Exception as e:
+    #         self.logger.error(f"Error processing {area_name}: {str(e)}")
+    #         return {
+    #             "pcb_name": area_name,
+    #             "barcode": barcode_data,
+    #             "detected_objects": [],
+    #             "detected_counts": {},
+    #             "processed_image": None,
+    #             "original_crop": None,
+    #             "resized_crop": None,
+    #             "total_objects": 0,
+    #             "timestamp": datetime.datetime.now().isoformat(),
+    #             "crop_coordinates": crop_coords,
+                
+    #             # Wire detection specific
+    #             "detected_colors": [],
+    #             "has_all_colors": False,
+    #             "correct_order": False,
+    #             "order_valid": False,
+    #             "color_positions": {},
+    #             "error": str(e),
+    #             "wire_validation": {
+    #                 "has_red": False,
+    #                 "has_yellow": False,
+    #                 "has_grey": False,
+    #                 "has_purple": False,
+    #                 "sequence_correct": False,
+    #                 "all_colors_detected": False
+    #             }
+    #         }
+
     def _process_wire_detection_area_enhanced(self, frame, crop_coords, area_name, barcode_data):
-        """Enhanced wire detection processing for dual PCB"""
+        """Enhanced wire detection processing for dual PCB - ปรับปรุงการวาดกรอบ"""
         try:
             # ใช้ PCBCropper สำหรับ crop และ resize
             pcb_name = area_name.lower()
@@ -991,8 +1461,6 @@ class YoloDetectionSystem:
             
             # Crop และ resize
             resized = self.pcb_cropper.crop_and_resize_pcb(frame, pcb_name)
-            
-            # Also get the original crop (without resize) for display
             original_crop = self.pcb_cropper.crop_pcb_area(frame, pcb_name)
             
             # คืนค่า coordinates เดิม
@@ -1057,12 +1525,12 @@ class YoloDetectionSystem:
                         else:
                             detected_counts[class_name] = 1
                         
-                        # วาดกรอบบนภาพที่ resize แล้ว
-                        cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                        # ✅ วาดกรอบเริ่มต้น (สีเทา) ก่อนการตรวจสอบ
+                        cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (128, 128, 128), 2)
                         cv2.putText(annotated_image, f"{class_name}: {confidence:.2f}", 
-                                (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                                (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (128, 128, 128), 1)
                         
-                        # วาดกรอบบนภาพต้นฉบับ
+                        # วาดกรอบบนภาพต้นฉบับ (สีขาว)
                         orig_x1 = x + int(x1 * w / 240)
                         orig_y1 = y + int(y1 * h / 240)
                         orig_x2 = x + int(x2 * w / 240)
@@ -1074,66 +1542,16 @@ class YoloDetectionSystem:
 
             self.logger.info(f"{area_name} - Detected colors with positions: {color_x1}")
             
-            # ตรวจสอบว่ามีครบ 4 สี และเรียงลำดับ Red Yellow Grey Purple
-            has_all_colors = all(color in color_x1 for color in self.wire_expected_order)
-            correct_order = False
-            order_valid = False  # เริ่มต้นเป็น False
+            # ✅ ตรวจสอบ wire sequence โดยใช้ validate_wire_sequence_for_pcb_area ใหม่
+            wire_validation = self.validate_wire_sequence_for_pcb_area(color_x1, area_name)
             
-            if has_all_colors:
-                try:
-                    # ตรวจสอบลำดับ x1: Red < Yellow < Grey < Purple
-                    red_x1 = color_x1["Red"][0]
-                    yellow_x1 = color_x1["Yellow"][0]
-                    # Handle both "Grey" and "Gray" spellings
-                    grey_x1 = color_x1.get("Grey", color_x1.get("Gray", (float('inf'), 0, 0, 0)))[0]
-                    purple_x1 = color_x1["Purple"][0]
-                    
-                    # Check if Grey/Gray was found
-                    if grey_x1 == float('inf'):
-                        self.logger.warning(f"{area_name}: Grey/Gray color not found in detection")
-                        correct_order = False
-                        order_valid = False
-                    else:
-                        # Check correct sequence: Red < Yellow < Grey < Purple
-                        if red_x1 < yellow_x1 < grey_x1 < purple_x1:
-                            correct_order = True
-                            order_valid = True
-                            self.logger.info(f"{area_name}: Wire colors in correct order - Red({red_x1}) < Yellow({yellow_x1}) < Grey({grey_x1}) < Purple({purple_x1})")
-                        else:
-                            correct_order = False
-                            order_valid = False
-                            self.logger.warning(f"{area_name}: Wire colors order incorrect - Red({red_x1}), Yellow({yellow_x1}), Grey({grey_x1}), Purple({purple_x1})")
-                            
-                            # วาดกรอบผิดปกติ (สีแดง) เฉพาะสีที่ผิดลำดับ
-                            order_list = [("Red", red_x1), ("Yellow", yellow_x1), ("Grey", grey_x1), ("Purple", purple_x1)]
-                            for idx in range(1, len(order_list)):
-                                if order_list[idx-1][1] >= order_list[idx][1]:
-                                    cname = order_list[idx][0]
-                                    if cname in color_x1:
-                                        x1_err, y1_err, x2_err, y2_err = color_x1[cname]
-                                        
-                                        # วาดกรอบแดงบนภาพ resize
-                                        cv2.rectangle(annotated_image, (x1_err, y1_err), (x2_err, y2_err), (0,0,255), 3)
-                                        cv2.putText(annotated_image, f"Wrong: {cname}", (x1_err, y2_err+20), 
-                                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
-                                        
-                                        # วาดกรอบแดงบนภาพต้นฉบับ
-                                        orig_x1 = x + int(x1_err * w / 240)
-                                        orig_y1 = y + int(y1_err * h / 240)
-                                        orig_x2 = x + int(x2_err * w / 240)
-                                        orig_y2 = y + int(y2_err * h / 240)
-                                        cv2.rectangle(frame, (orig_x1, orig_y1), (orig_x2, orig_y2), (0,0,255), 3)
-                                        cv2.putText(frame, f"Wrong: {cname}", (orig_x1, orig_y2+20), 
-                                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,0,255), 2)
-                                        
-                except KeyError as ke:
-                    self.logger.error(f"Missing color in detection for {area_name}: {ke}")
-                    order_valid = False
-                    correct_order = False
-            else:
-                order_valid = False
-                missing_colors = [color for color in self.wire_expected_order if color not in color_x1]
-                self.logger.warning(f"{area_name}: Missing wire colors: {missing_colors}")
+            # ✅ วาดกรอบสีตามผลการตรวจสอบ (แทนที่กรอบเทาเดิม)
+            self.draw_incorrect_sequence_markers_on_image(annotated_image, color_x1, wire_validation)
+            
+            # ใช้ข้อมูลจาก wire_validation
+            has_all_colors = wire_validation.get('has_all_colors', False)
+            correct_order = wire_validation.get('sequence_correct', False)
+            order_valid = wire_validation.get('sequence_correct', False)
 
             # แสดงผลสถานะบน frame พร้อม barcode
             status_y = y - 20 if y > 30 else y + h + 30
@@ -1149,9 +1567,9 @@ class YoloDetectionSystem:
                 "barcode": barcode_data,
                 "detected_objects": detected_objects,
                 "detected_counts": detected_counts,
-                "processed_image": annotated_image,  # ภาพที่มี bounding boxes
-                "original_crop": original_crop,      # ภาพ crop ต้นฉบับ (ไม่มี resize)
-                "resized_crop": resized,            # ภาพที่ resize แล้วสำหรับ inference
+                "processed_image": annotated_image,  # ภาพที่มี bounding boxes สีเขียว/แดง
+                "original_crop": original_crop,
+                "resized_crop": resized,
                 "total_objects": len(detected_objects),
                 "timestamp": datetime.datetime.now().isoformat(),
                 "crop_coordinates": crop_coords,
@@ -1160,16 +1578,9 @@ class YoloDetectionSystem:
                 "detected_colors": detected_colors,
                 "has_all_colors": has_all_colors,
                 "correct_order": correct_order,
-                "order_valid": order_valid,  # This is the key field for validation
+                "order_valid": order_valid,
                 "color_positions": color_x1,
-                "wire_validation": {
-                    "has_red": "Red" in color_x1,
-                    "has_yellow": "Yellow" in color_x1,
-                    "has_grey": "Grey" in color_x1 or "Gray" in color_x1,
-                    "has_purple": "Purple" in color_x1,
-                    "sequence_correct": correct_order,
-                    "all_colors_detected": has_all_colors
-                }
+                "wire_validation": wire_validation  # เพิ่มข้อมูล validation ครบถ้วน
             }
             
         except Exception as e:
@@ -1201,7 +1612,7 @@ class YoloDetectionSystem:
                     "sequence_correct": False,
                     "all_colors_detected": False
                 }
-            }
+            }    
 
     def process_dual_pcb_wire_detection(self, full_image, barcode_data, project="AXC", project_config=None):
         """
@@ -1618,6 +2029,23 @@ class YoloDetectionSystem:
 
     def _process_frame_with_barcode(self, frame, frame_full, barcode_data, project, project_config):
         """Process frame with known barcode information"""
+        if not self.ensure_model_ready():
+            self.logger.error("Skipping frame processing: model not loaded")
+            return frame, {
+                'timestamp': datetime.datetime.now().isoformat(),
+                'barcode': barcode_data,
+                'project': project,
+                'project_config': project_config,
+                'is_valid': False,
+                'detected_counts': {},
+                'missing_components': [],
+                'color_name': None,
+                'project_color': None,
+                'color_valid': False,
+                'hsv_values': {},
+                'error': 'model_not_loaded'
+            }, False
+        
         # Run object detection
         results = list(self.model(frame, stream=True, conf=self.confidence_threshold))
 
@@ -1826,6 +2254,24 @@ class YoloDetectionSystem:
     def process_frame(self, input_frame=None):
         """Process a single frame from the camera or use provided frame"""
         # Use provided frame or capture a new one
+        if not self.ensure_model_ready():
+            self.logger.error("Skipping frame: model not loaded")
+            return (input_frame if input_frame is not None else 
+                    np.zeros((480, 640, 3), dtype=np.uint8)), {
+                        'timestamp': datetime.datetime.now().isoformat(),
+                        'barcode': None,
+                        'project': None,
+                        'project_config': {},
+                        'is_valid': False,
+                        'detected_counts': {},
+                        'missing_components': [],
+                        'color_name': None,
+                        'project_color': None,
+                        'color_valid': False,
+                        'hsv_values': {},
+                        'error': 'model_not_loaded'
+                    }
+        
         if input_frame is not None:
             frame = input_frame
         else:

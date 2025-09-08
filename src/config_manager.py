@@ -4,6 +4,7 @@ import os
 import shutil
 import logging
 from pathlib import Path
+from tkinter import simpledialog 
 
 # Import API client
 from src.api_client import APIClient
@@ -388,6 +389,242 @@ class ConfigManager:
             
         return self.save_config()
     
+    def update_project_full(self, project_name, project_config):
+        """
+        Update complete project configuration
+        
+        Args:
+            project_name: Name of the project
+            project_config: Complete project configuration dictionary
+            
+        Returns:
+            bool: Success status
+        """
+        try:
+            if "projects" not in self.config:
+                self.config["projects"] = {}
+            
+            # Update the project configuration
+            self.config["projects"][project_name] = project_config
+            
+            # Save to file
+            success = self.save_config()
+            
+            if success:
+                self.logger.info(f"Updated project '{project_name}' with full configuration")
+            else:
+                self.logger.error(f"Failed to save updated project '{project_name}'")
+            
+            return success
+            
+        except Exception as e:
+            self.logger.error(f"Error updating project '{project_name}': {e}")
+            return False
+        
+    def get_project_pcb_configuration(self, project_name):
+        """Get PCB configuration for a specific project"""
+        try:
+            projects = self.get_all_projects()
+            project = projects.get(project_name, {})
+            
+            return {
+                'dual_pcb': project.get('dual_pcb', False),
+                'dual_serial_support': project.get('dual_serial_support', False),
+                'pcb1_enabled': project.get('pcb1_enabled', True),
+                'pcb2_enabled': project.get('pcb2_enabled', True)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error getting PCB configuration for project '{project_name}': {e}")
+            return {
+                'dual_pcb': False,
+                'dual_serial_support': False,
+                'pcb1_enabled': True,
+                'pcb2_enabled': True
+            }
+    
+    def update_project_pcb_settings(self, project_name, dual_pcb=None, dual_serial_support=None, 
+                                   pcb1_enabled=None, pcb2_enabled=None):
+        """
+        Update only PCB-related settings for a project
+        
+        Args:
+            project_name: Name of the project
+            dual_pcb: Enable dual PCB mode (optional)
+            dual_serial_support: Enable dual serial support (optional)  
+            pcb1_enabled: Enable PCB1 inspection (optional)
+            pcb2_enabled: Enable PCB2 inspection (optional)
+            
+        Returns:
+            bool: Success status
+        """
+        try:
+            projects = self.get_all_projects()
+            if project_name not in projects:
+                self.logger.error(f"Project '{project_name}' not found")
+                return False
+            
+            project_config = projects[project_name].copy()
+            
+            # Update only provided fields
+            if dual_pcb is not None:
+                project_config['dual_pcb'] = dual_pcb
+            if dual_serial_support is not None:
+                project_config['dual_serial_support'] = dual_serial_support
+            if pcb1_enabled is not None:
+                project_config['pcb1_enabled'] = pcb1_enabled
+            if pcb2_enabled is not None:
+                project_config['pcb2_enabled'] = pcb2_enabled
+            
+            # Validation: ensure at least one PCB is enabled if dual_pcb is True
+            if project_config.get('dual_pcb', False):
+                if not project_config.get('pcb1_enabled', True) and not project_config.get('pcb2_enabled', True):
+                    project_config['pcb1_enabled'] = True  # Force at least PCB1
+                    self.logger.warning(f"Forced PCB1 enabled for project '{project_name}' - at least one PCB must be enabled")
+            
+            return self.update_project_full(project_name, project_config)
+            
+        except Exception as e:
+            self.logger.error(f"Error updating PCB settings for project '{project_name}': {e}")
+            return False
+        
+    def get_project_inspection_mode(self, project_name):
+        """
+        Get the inspection mode for a project based on PCB configuration
+        Modified: Single PCB now uses dual_pcb=true, dual_serial=false
+        """
+        try:
+            pcb_config = self.get_project_pcb_configuration(project_name)
+            
+            dual_pcb = pcb_config['dual_pcb']
+            dual_serial = pcb_config['dual_serial_support']
+            pcb1_enabled = pcb_config['pcb1_enabled']
+            pcb2_enabled = pcb_config['pcb2_enabled']
+            
+            # Get project details
+            projects = self.get_all_projects()
+            project_data = projects.get(project_name, {})
+            customer = project_data.get('customer', 'AXC')
+            
+            if pcb1_enabled and pcb2_enabled and dual_serial:
+                # Both PCBs with dual serial
+                mode = "dual_pcb_dual_serial"
+                description = f"Dual Serial Mode ({customer}): Scan 2 barcodes, inspect both PCBs"
+                scan_count = 2
+            elif pcb1_enabled and pcb2_enabled:
+                # Both PCBs with single barcode
+                mode = "dual_pcb_single_serial"
+                description = f"Dual PCB ({customer}): Inspect both PCB1 and PCB2 with same barcode"
+                scan_count = 1
+            elif pcb1_enabled and not pcb2_enabled:
+                # ✅ CHANGED: PCB1 only now uses dual structure
+                mode = "pcb1_only_dual"
+                description = f"PCB1 Only Dual Mode ({customer}): Scan PCB1, PCB2 marked as NG"
+                scan_count = 1
+            elif not pcb1_enabled and pcb2_enabled:
+                # ✅ CHANGED: PCB2 only now uses dual structure
+                mode = "pcb2_only_dual"
+                description = f"PCB2 Only Dual Mode ({customer}): Scan PCB2, PCB1 marked as NG"
+                scan_count = 1
+            else:
+                # Standard single PCB mode (legacy)
+                mode = "single_pcb"
+                description = f"Single PCB mode ({customer}) - standard inspection"
+                scan_count = 1
+            
+            return {
+                'mode': mode,
+                'description': description,
+                'scan_count': scan_count,
+                'dual_pcb': dual_pcb,
+                'dual_serial': dual_serial,
+                'pcb1_enabled': pcb1_enabled,
+                'pcb2_enabled': pcb2_enabled,
+                'customer': customer,
+                'project_name': project_name
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error getting inspection mode for project '{project_name}': {e}")
+            return {
+                'mode': 'error',
+                'description': 'Error determining inspection mode',
+                'scan_count': 1,
+                'dual_pcb': False,
+                'dual_serial': False,
+                'pcb1_enabled': True,
+                'pcb2_enabled': True,
+                'customer': 'AXC',
+                'project_name': project_name
+            }
+        
+    def get_pcb_coordinates(self, project_name=None):
+        """
+        Get PCB coordinates from config
+        
+        Args:
+            project_name: Optional project name to get coordinates from specific project
+            
+        Returns:
+            dict: PCB coordinates {'pcb1': (x,y,w,h), 'pcb2': (x,y,w,h)}
+        """
+        try:
+            # If project name is provided, get coordinates from that project
+            if project_name:
+                projects = self.config.get('projects', {})
+                project_config = projects.get(project_name, {})
+                pcb_coords = project_config.get('pcb_coordinates', {})
+                
+                if pcb_coords:
+                    # Convert list format to tuple format
+                    result = {}
+                    for pcb_name, coords in pcb_coords.items():
+                        if isinstance(coords, list) and len(coords) == 4:
+                            result[pcb_name] = tuple(coords)
+                        else:
+                            result[pcb_name] = coords
+                    return result
+            
+            # Default coordinates (fallback or when no project specified)
+            # Try to get from first project that has coordinates
+            projects = self.config.get('projects', {})
+            for project_name, project_config in projects.items():
+                pcb_coords = project_config.get('pcb_coordinates', {})
+                if pcb_coords:
+                    result = {}
+                    for pcb_name, coords in pcb_coords.items():
+                        if isinstance(coords, list) and len(coords) == 4:
+                            result[pcb_name] = tuple(coords)
+                        else:
+                            result[pcb_name] = coords
+                    return result
+            
+            # Ultimate fallback coordinates
+            return {
+                'pcb1': (1458, 1357, 272, 155),
+                'pcb2': (3560, 1322, 272, 155)
+            }
+            
+        except Exception as e:
+            self.logger.error(f"Error getting PCB coordinates: {e}")
+            # Return default coordinates on error
+            return {
+                'pcb1': (1458, 1357, 272, 155),
+                'pcb2': (3560, 1322, 272, 155)
+            }
+        
+    def get_project_pcb_coordinates(self, project_name):
+        """
+        Get PCB coordinates for a specific project
+        
+        Args:
+            project_name: Name of the project
+            
+        Returns:
+            dict: PCB coordinates for the project
+        """
+        return self.get_pcb_coordinates(project_name)
+
     def delete_project(self, name):
         """Delete a project configuration"""
         if name in self.config["projects"]:
@@ -566,3 +803,161 @@ class ConfigManager:
             self.logger.info("API cache cleared")
             return True
         return False
+    
+    def get_all_models(self):
+        """
+        Get all model configurations
+        
+        Returns:
+            dict: All model configurations
+        """
+        return self.config.get("models", {})
+    
+    def add_model(self, name, path, confidence=None):
+        """
+        Add a model entry into 'models' (non-breaking).
+        If confidence omitted, fallback to global model confidence.
+        """
+        if "models" not in self.config:
+            self.config["models"] = {}
+        if confidence is None:
+            confidence = self.config.get("model", {}).get("confidence", 0.5)
+        self.config["models"][name] = {
+            "path": path,
+            "confidence": confidence
+        }
+        return self.save_config()
+
+    def update_named_model(self, name, path=None, confidence=None):
+        """
+        Update an existing named model. Returns False if not found.
+        """
+        models = self.config.get("models")
+        if not models or name not in models:
+            return False
+        if path is not None:
+            models[name]["path"] = path
+        if confidence is not None:
+            models[name]["confidence"] = confidence
+        return self.save_config()
+
+    def delete_model(self, name):
+        """
+        Delete a named model. Does nothing if models section missing.
+        """
+        models = self.config.get("models")
+        if not models or name not in models:
+            return False
+        del models[name]
+        return self.save_config()
+
+    def get_model_for_project(self, project_name):
+        """
+        If project has 'model_name' or 'model_path', resolve it.
+        Order:
+          1. project['model_path']
+          2. models[ project['model_name'] ]
+          3. convention models/<project_name>.pt (if exists)
+          4. fallback single self.config['model']
+        """
+        project = self.config.get("projects", {}).get(project_name, {})
+        # explicit path inside project
+        explicit_path = project.get("model_path")
+        if explicit_path:
+            return {"path": explicit_path,
+                    "confidence": self.config.get("model", {}).get("confidence", 0.5)}
+        # named model
+        model_name = project.get("model_name")
+        models = self.get_all_models()
+        if model_name and model_name in models:
+            return models[model_name]
+        # filename convention
+        candidate = os.path.join("models", f"{project_name}.pt")
+        if os.path.exists(candidate):
+            return {"path": candidate,
+                    "confidence": self.config.get("model", {}).get("confidence", 0.5)}
+        # fallback single model structure
+        return self.get_model_config()
+    
+    def get_project_info(self, barcode):
+        """
+        Get project information from barcode
+        Args:
+            barcode (str): The scanned barcode
+        Returns:
+            dict: Project information including project name and config
+        """
+        try:
+            # Try to get project from barcode mapping first
+            project, project_config = self.get_project_from_barcode(barcode)
+            
+            if project and project_config:
+                return {
+                    'project': project,
+                    'barcode': barcode,
+                    'customer': project_config.get('customer', 'AXC'),
+                    'type': project_config.get('type', 'standard'),
+                    'dual_pcb': project_config.get('dual_pcb', False),
+                    'dual_serial_support': project_config.get('dual_serial_support', False),
+                    'model_name': project_config.get('model_name', project),
+                    **project_config  # Include all project config
+                }
+            else:
+                # Default project info if no specific project found
+                return {
+                    'project': 'Default_Project',
+                    'barcode': barcode,
+                    'customer': 'AXC',
+                    'type': 'standard',
+                    'dual_pcb': False,
+                    'dual_serial_support': False,
+                    'model_name': 'default'
+                }
+                
+        except Exception as e:
+            self.logger.error(f"Error getting project info for barcode {barcode}: {e}")
+            return {
+                'project': None,
+                'barcode': barcode,
+                'customer': 'AXC',
+                'type': 'standard',
+                'dual_pcb': False,
+                'dual_serial_support': False,
+                'model_name': 'default'
+            }
+        
+    def migrate_single_pcb_projects_to_dual_structure(self):
+        """Migrate existing single PCB projects to use dual_pcb=true structure"""
+        try:
+            projects = self.get_all_projects()
+            updated_projects = []
+            
+            for project_name, project_config in projects.items():
+                pcb1_enabled = project_config.get('pcb1_enabled', True)
+                pcb2_enabled = project_config.get('pcb2_enabled', True)
+                dual_pcb = project_config.get('dual_pcb', False)
+                dual_serial = project_config.get('dual_serial_support', False)
+                
+                # Check if this is a single PCB project that needs migration
+                if (pcb1_enabled and not pcb2_enabled) or (not pcb1_enabled and pcb2_enabled):
+                    if not dual_pcb:  # Only migrate if not already using dual structure
+                        # Update to use dual structure
+                        project_config['dual_pcb'] = True
+                        project_config['dual_serial_support'] = False
+                        
+                        # Update the project
+                        self.update_project_full(project_name, project_config)
+                        updated_projects.append(project_name)
+                        
+                        self.logger.info(f"Migrated project '{project_name}' to dual PCB structure")
+            
+            if updated_projects:
+                self.logger.info(f"Migration complete: Updated {len(updated_projects)} projects: {updated_projects}")
+                return True
+            else:
+                self.logger.info("No projects needed migration")
+                return False
+                
+        except Exception as e:
+            self.logger.error(f"Error during project migration: {e}")
+            return False  

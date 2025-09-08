@@ -43,10 +43,21 @@ class MainWindow(ttk.Frame):
 
         self.pack(fill="both", expand=True)
         self._build_menu()
-        self._build_tabs()
+        self._build_tabs()  # This now includes proper attachment
         self._build_status_bar()
         self._initialize_system()
         self._hook_window_close()
+
+    def on_project_change(self, project_name, project_config):
+        """Handle project change events from config editor"""
+        try:
+            # Auto-configure camera frame processing modes
+            if hasattr(self, 'camera_frame'):
+                self.camera_frame.auto_configure_processing_mode(project_name, project_config)
+                self.logger.info(f"Auto-configured processing modes for project: {project_name}")
+                
+        except Exception as e:
+            self.logger.error(f"Error handling project change: {e}")    
 
     def _build_menu(self) -> None:
         menubar = tk.Menu(self.root)
@@ -84,11 +95,16 @@ class MainWindow(ttk.Frame):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
 
-        self.detection_tab   = CameraFrame(self.notebook, self.detector)
-        self.statistics_tab  = StatisticsFrame(self.notebook, self.db_logger)
-        self.history_tab     = InspectionHistoryFrame(self.notebook, self.db_logger)
-        self.config_tab      = ConfigEditor(self.notebook, self.config_manager)
+        # 1. Create camera frame first
+        self.detection_tab = CameraFrame(self.notebook, self.detector)
+        self.statistics_tab = StatisticsFrame(self.notebook, self.db_logger)
+        self.history_tab = InspectionHistoryFrame(self.notebook, self.db_logger)
+        self.config_tab = ConfigEditor(self.notebook, self.config_manager)
 
+        # 2. ✅ ATTACH camera frame to config editor BEFORE adding to notebook
+        self.config_tab.attach_camera_frame(self.detection_tab)
+
+        # 3. Add tabs to notebook
         for widget, title in (
             (self.detection_tab, "Detection"),
             (self.statistics_tab, "Statistics"),
