@@ -464,8 +464,7 @@ class YoloDetectionSystem:
 
     def process_single_pcb_area_with_prediction(self, full_image, coords, pcb_name, barcode_data, project, project_config):
         """
-        Process a single PCB area - crop, resize และ run YOLO prediction
-        ปรับปรุงการวาดกรอบตามผลการตรวจสอบ
+        Process a single PCB area - Fixed to properly populate PCB info
         """
         try:
             if not self.ensure_model_ready():
@@ -520,13 +519,14 @@ class YoloDetectionSystem:
                         
                         self.logger.debug(f"{pcb_name} - Class ID: {class_id}, Name: {class_name}, x1: {x1}, y1: {y1}, conf: {confidence:.2f}")
                         
-                        # Store object info
+                        # Store object info with proper PCB source info
                         detected_objects.append({
                             'class_name': class_name,
                             'confidence': confidence,
                             'coordinates': (x1, y1, x2, y2),
                             'pcb_source': pcb_name,
-                            'serial_barcode': barcode_data
+                            'serial_barcode': barcode_data,
+                            'project': project  # ✅ Add project info
                         })
                         
                         # Count objects
@@ -541,7 +541,7 @@ class YoloDetectionSystem:
                             color_positions[class_name] = (x1, y1, x2, y2)
                             self.logger.debug(f"{pcb_name} - {class_name} at position x1={x1}")
                         
-                        # ✅ วาดกรอบเริ่มต้น (สีเทา) ก่อนการตรวจสอบ
+                        # Draw bounding box with initial color (gray)
                         cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (128, 128, 128), 2)
                         cv2.putText(annotated_image, f"{class_name}: {confidence:.2f}", 
                                 (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (128, 128, 128), 1)
@@ -549,16 +549,21 @@ class YoloDetectionSystem:
             # Step 4: Validate wire sequence
             wire_validation = self.validate_wire_sequence_for_pcb_area(color_positions, pcb_name)
             
-            # ✅ Step 5: วาดกรอบสีตามผลการตรวจสอบ (แทนที่กรอบเทาเดิม)
+            # Step 5: Draw validation results on image
             self.draw_incorrect_sequence_markers_on_image(annotated_image, color_positions, wire_validation)
             
-            # Step 6: Create result object
+            # ✅ Step 6: Get customer from project config for proper classification
+            customer = project_config.get('customer', 'AXC') if project_config else 'AXC'
+            project_type = project_config.get('type', 'component_detection') if project_config else 'component_detection'
+            
+            # Step 7: Create result object with complete PCB information
             result = {
                 'pcb_name': pcb_name,
                 'barcode': barcode_data,
-                'serial_barcode': barcode_data,
-                'project': project,
-                'project_config': project_config,
+                'serial_barcode': barcode_data,  # ✅ Ensure serial is populated
+                'project': project,              # ✅ Ensure project is populated
+                'customer': customer,            # ✅ Add customer info
+                'project_config': project_config or {},  # ✅ Ensure project_config is populated
                 'detected_objects': detected_objects,
                 'detected_counts': detected_counts,
                 'processed_image': annotated_image,
@@ -574,7 +579,10 @@ class YoloDetectionSystem:
                 'wire_validation': wire_validation,
                 'has_all_colors': len(color_positions) == 4 and all(color in color_positions for color in self.wire_expected_order),
                 'order_valid': wire_validation.get('sequence_correct', True),
-                'correct_order': wire_validation.get('sequence_correct', True)
+                'correct_order': wire_validation.get('sequence_correct', True),
+                
+                # ✅ Add detection method for better tracking
+                'detection_method': f'{pcb_name}_wire_detection' if customer == 'LNK' else f'{pcb_name}_component_detection'
             }
             
             sequence_status = "OK" if wire_validation.get('sequence_correct', True) else "NG"
@@ -997,10 +1005,10 @@ class YoloDetectionSystem:
 
     def combine_dual_pcb_results_with_mapping(self, pcb_results, pcb_mapping):
         """
-        รวมผลลัพธ์จาก dual PCB พร้ฆอม serial mapping - ยึดตาม combine_wire_detection_results เดิม
+        Combine dual PCB results with serial mapping - Fixed PCB info preservation
         """
         try:
-            # Determine detection method based on PCB results (ยึดตาม logic เดิม)
+            # Determine detection method based on PCB results
             is_wire_detection = any(
                 pcb_result and pcb_result.get('wire_validation') is not None 
                 for pcb_result in pcb_results.values()
@@ -1008,12 +1016,16 @@ class YoloDetectionSystem:
             
             detection_method = 'dual_serial_wire_detection' if is_wire_detection else 'dual_serial_standard_detection'
             
-            # Basic combination (ยึดตาม combine_wire_detection_results เดิม)
+            # Extract customer from project config
+            customer = self._extract_customer_from_pcb_mapping(pcb_mapping)
+            project_name = self._extract_project_from_pcb_mapping(pcb_mapping)
+            
+            # Basic combination
             total_detected_counts = {}
             all_detected_objects = []
             all_detected_colors = []
             
-            # Wire validation summary for wire detection (ยึดตามโครงสร้างเดิม)
+            # Wire validation summary for wire detection
             wire_validation_summary = {
                 'pcb1_valid': False,
                 'pcb2_valid': False, 
@@ -1022,9 +1034,12 @@ class YoloDetectionSystem:
                 'color_distribution': {}
             }
             
+            # ✅ ENHANCED: Preserve and enrich PCB mapping with additional info
+            enhanced_pcb_mapping = {}
+            
             for pcb_name, pcb_result in pcb_results.items():
                 if pcb_result:
-                    # Combine counts (ยึดตาม logic เดิม)
+                    # Combine counts
                     for class_name, count in pcb_result.get('detected_counts', {}).items():
                         if class_name in total_detected_counts:
                             total_detected_counts[class_name] += count
@@ -1035,7 +1050,7 @@ class YoloDetectionSystem:
                     for obj in pcb_result.get('detected_objects', []):
                         all_detected_objects.append(obj)
                     
-                    # Wire validation (if applicable) - ยึดตาม logic เดิม
+                    # Wire validation (if applicable)
                     if is_wire_detection:
                         wire_valid = pcb_result.get('order_valid', False)
                         if pcb_name == 'pcb1':
@@ -1043,12 +1058,41 @@ class YoloDetectionSystem:
                         elif pcb_name == 'pcb2':
                             wire_validation_summary['pcb2_valid'] = wire_valid
                         
-                        # รวม colors สำหรับ wire detection
+                        # Combine colors for wire detection
                         detected_colors = pcb_result.get('detected_colors', [])
                         all_detected_colors.extend(detected_colors)
                         wire_validation_summary['total_wires'] += len(detected_colors)
+                    
+                    # ✅ ENHANCED: Create enriched PCB mapping with result data
+                    original_mapping = pcb_mapping.get(pcb_name, {})
+                    enhanced_pcb_mapping[pcb_name] = {
+                        # Original mapping data
+                        'barcode': original_mapping.get('barcode', pcb_result.get('barcode', 'Unknown')),
+                        'project': original_mapping.get('project', pcb_result.get('project', 'Unknown')),
+                        'config': original_mapping.get('config', pcb_result.get('project_config', {})),
+                        
+                        # ✅ Additional enriched data from results
+                        'customer': pcb_result.get('customer', customer),
+                        'detection_method': pcb_result.get('detection_method', f'{pcb_name}_detection'),
+                        'objects_found': pcb_result.get('total_objects', 0),
+                        'validation_status': 'OK' if pcb_result.get('order_valid', True) else 'NG',
+                        'processed': True
+                    }
+                else:
+                    # ✅ Handle missing PCB results
+                    original_mapping = pcb_mapping.get(pcb_name, {})
+                    enhanced_pcb_mapping[pcb_name] = {
+                        'barcode': original_mapping.get('barcode', 'N/A'),
+                        'project': original_mapping.get('project', 'N/A'),
+                        'config': original_mapping.get('config', {}),
+                        'customer': 'N/A',
+                        'detection_method': 'not_processed',
+                        'objects_found': 0,
+                        'validation_status': 'N/A',
+                        'processed': False
+                    }
             
-            # Overall validation (ยึดตาม logic เดิม)
+            # Overall validation
             if is_wire_detection:
                 wire_validation_summary['both_valid'] = (
                     wire_validation_summary['pcb1_valid'] and 
@@ -1056,7 +1100,7 @@ class YoloDetectionSystem:
                 )
                 is_valid = wire_validation_summary['both_valid']
                 
-                # Color distribution สำหรับ wire detection (ยึดตาม logic เดิม)
+                # Color distribution for wire detection
                 for color in all_detected_colors:
                     if color in wire_validation_summary['color_distribution']:
                         wire_validation_summary['color_distribution'][color] += 1
@@ -1066,16 +1110,24 @@ class YoloDetectionSystem:
                 # Standard detection - check if any objects found
                 is_valid = len(all_detected_objects) > 0
             
-            # Get primary barcode for filename (ยึดตาม logic เดิม)
-            primary_barcode = pcb_mapping.get('pcb1_barcode', 'Dual_Serial')
+            # Get primary barcode for filename
+            primary_barcode = enhanced_pcb_mapping.get('pcb1', {}).get('barcode', 'Dual_Serial')
             
-            # Create combined results (ยึดตาม combine_wire_detection_results เดิม)
+            # Extract primary project config from first available PCB
+            primary_project_config = {}
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_config = enhanced_pcb_mapping.get(pcb_name, {}).get('config', {})
+                if pcb_config:
+                    primary_project_config = pcb_config
+                    break
+            
+            # Create combined results with enhanced PCB mapping
             combined_results = {
                 'timestamp': datetime.datetime.now().isoformat(),
                 'barcode': primary_barcode,
-                'project': 'Dual Serial PCB Inspection',
-                'customer': 'Dual_Serial',
-                'project_config': {},
+                'project': project_name,
+                'customer': customer,
+                'project_config': primary_project_config,
                 'detection_method': detection_method,
                 'barcode_source': 'manual_scanner',
                 
@@ -1085,19 +1137,8 @@ class YoloDetectionSystem:
                 'is_valid': is_valid,
                 'total_objects_detected': len(all_detected_objects),
                 
-                # Serial mapping info
-                'pcb_mapping': {
-                    'pcb1': {
-                        'barcode': pcb_mapping.get('pcb1_barcode'),
-                        'project': pcb_mapping.get('pcb1_project'),
-                        'config': pcb_mapping.get('pcb1_config')
-                    },
-                    'pcb2': {
-                        'barcode': pcb_mapping.get('pcb2_barcode'),
-                        'project': pcb_mapping.get('pcb2_project'),
-                        'config': pcb_mapping.get('pcb2_config')
-                    }
-                },
+                # ✅ ENHANCED: Use enriched PCB mapping instead of original
+                'pcb_mapping': enhanced_pcb_mapping,
                 
                 # PCB results
                 'pcb_results': pcb_results,
@@ -1105,11 +1146,11 @@ class YoloDetectionSystem:
                 'pcb2_objects': len(pcb_results.get('pcb2', {}).get('detected_objects', [])),
                 'pcb_areas_processed': len([r for r in pcb_results.values() if r is not None]),
                 
-                # Wire detection specific (if applicable) - ยึดตามโครงสร้างเดิม
+                # Wire detection specific (if applicable)
                 'wire_validation_summary': wire_validation_summary if is_wire_detection else None,
                 'detected_colors': all_detected_colors if is_wire_detection else [],
                 
-                # Validation details (สำหรับ wire detection)
+                # Validation details (for wire detection)
                 'validation_details': {
                     'wire_sequence_pcb1': {
                         'required': 'Red < Yellow < Grey < Purple',
@@ -1123,7 +1164,7 @@ class YoloDetectionSystem:
                     }
                 } if is_wire_detection else {},
                 
-                # Compatibility fields (ยึดตามโครงสร้างเดิม)
+                # Compatibility fields
                 'color_valid': True,
                 'color_name': None,
                 'project_color': None,
@@ -1135,7 +1176,225 @@ class YoloDetectionSystem:
             
         except Exception as e:
             self.logger.error(f"Error combining dual PCB results with mapping: {e}")
-            return None                
+            return None   
+        
+    def _extract_customer_from_pcb_mapping(self, pcb_mapping):
+        """Extract customer name from PCB mapping data"""
+        try:
+            # Check each PCB's config for customer info
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_config = pcb_mapping.get(f'{pcb_name}_config', {})
+                if pcb_config and pcb_config.get('customer'):
+                    return pcb_config['customer']
+            
+            # Check each PCB's project info for customer hints
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_project = pcb_mapping.get(f'{pcb_name}_project', '')
+                if pcb_project:
+                    if 'LNK' in pcb_project.upper():
+                        return 'LNK'
+                    elif 'AXC' in pcb_project.upper():
+                        return 'AXC'
+                    elif 'LDL' in pcb_project.upper():
+                        return 'LDL'
+            
+            # Check barcodes for customer hints
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_barcode = pcb_mapping.get(f'{pcb_name}_barcode', '')
+                if pcb_barcode:
+                    # Look for LNK pattern (typically starts with specific prefixes)
+                    if any(prefix in pcb_barcode for prefix in ['10MDPI', 'LNK']):
+                        return 'LNK'
+                    elif 'AXC' in pcb_barcode.upper():
+                        return 'AXC'
+                    elif 'LDL' in pcb_barcode.upper():
+                        return 'LDL'
+            
+            # Default fallback
+            return 'AXC'
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting customer from PCB mapping: {e}")
+            return 'AXC'
+
+    def _extract_project_from_pcb_mapping(self, pcb_mapping):
+        """Extract project name from PCB mapping data"""
+        try:
+            # Get first available project name
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_project = pcb_mapping.get(f'{pcb_name}_project')
+                if pcb_project and pcb_project != 'Unknown':
+                    return pcb_project
+            
+            # Try to get from barcode mapping if project not directly available
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_barcode = pcb_mapping.get(f'{pcb_name}_barcode', '')
+                if pcb_barcode:
+                    # Try to match barcode to known projects
+                    project, project_config = self.config_manager.get_project_from_barcode(pcb_barcode)
+                    if project:
+                        return project
+            
+            # Fallback to generic name based on customer
+            customer = self._extract_customer_from_pcb_mapping(pcb_mapping)
+            return f"{customer} Dual Serial PCB Inspection"
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting project from PCB mapping: {e}")
+            return 'Dual Serial PCB Inspection'
+        
+    def _get_project_config_from_barcode(self, barcode):
+        """Get project configuration from barcode using config manager"""
+        try:
+            if not barcode or barcode in ['Unknown', 'N/A']:
+                return None, {}
+            
+            project, project_config = self.config_manager.get_project_from_barcode(barcode)
+            return project, project_config
+            
+        except Exception as e:
+            self.logger.error(f"Error getting project config for barcode {barcode}: {e}")
+            return None, {}
+    
+    def process_frame_with_context(self, image, customer, project_config):
+        """
+        Process frame with customer and project context for better component identification
+        
+        Args:
+            image: Input image to process
+            customer: Customer type (AXC, LNK, LDL)
+            project_config: Project configuration dictionary
+            
+        Returns:
+            tuple: (processed_image, detection_results)
+        """
+        try:
+            # Run YOLO detection
+            detection_results = self.run_detection_on_image(image)
+            
+            # Create processed image with annotations
+            processed_image = image.copy()
+            
+            # Get customer-specific validation logic
+            detected_objects = detection_results.get('detected_objects', [])
+            detected_counts = detection_results.get('detected_counts', {})
+            
+            # Draw bounding boxes with customer-specific colors/labels
+            for obj in detected_objects:
+                bbox = obj.get('bbox', [])
+                if len(bbox) == 4:
+                    x1, y1, x2, y2 = [int(coord) for coord in bbox]
+                    class_name = obj.get('class_name', 'Unknown')
+                    confidence = obj.get('confidence', 0.0)
+                    
+                    # Customer-specific color coding
+                    if customer == 'LNK':
+                        # Wire detection colors
+                        if class_name == 'Red':
+                            color = (0, 0, 255)  # Red
+                        elif class_name == 'Yellow':
+                            color = (0, 255, 255)  # Yellow
+                        elif class_name in ['Grey', 'Gray']:
+                            color = (128, 128, 128)  # Grey
+                        elif class_name == 'Purple':
+                            color = (128, 0, 128)  # Purple
+                        else:
+                            color = (255, 255, 255)  # White for unknown
+                    elif customer == 'AXC':
+                        # Component detection colors
+                        color = (0, 255, 0)  # Green for components
+                    else:
+                        # Default color
+                        color = (255, 0, 0)  # Blue
+                    
+                    # Draw bounding box
+                    cv2.rectangle(processed_image, (x1, y1), (x2, y2), color, 2)
+                    cv2.putText(processed_image, f"{class_name}: {confidence:.2f}", 
+                            (x1, y1-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            
+            # Validate based on customer type
+            is_valid = self._validate_detection_by_customer(detected_counts, customer, project_config)
+            
+            # Create comprehensive results
+            results = {
+                'detected_objects': detected_objects,
+                'detected_counts': detected_counts,
+                'total_objects': len(detected_objects),
+                'is_valid': is_valid,
+                'customer': customer,
+                'project_config': project_config,
+                'timestamp': datetime.datetime.now().isoformat()
+            }
+            
+            return processed_image, results
+            
+        except Exception as e:
+            self.logger.error(f"Error processing frame with context: {e}")
+            return image, {
+                'detected_objects': [],
+                'detected_counts': {},
+                'total_objects': 0,
+                'is_valid': False,
+                'customer': customer,
+                'project_config': project_config,
+                'error': str(e)
+            }    
+
+    def _validate_detection_by_customer(self, detected_counts, customer, project_config):
+        """Validate detection results based on customer type"""
+        try:
+            if customer == 'LNK':
+                # LNK wire validation - check if required colors are present
+                required_colors = project_config.get('required_colors', ['Red', 'Yellow', 'Grey', 'Purple'])
+                return all(detected_counts.get(color, 0) > 0 for color in required_colors)
+            
+            elif customer == 'AXC':
+                # AXC component validation - check if any components detected
+                return sum(detected_counts.values()) > 0
+            
+            elif customer == 'LDL':
+                # LDL component validation - check if spacers and stickers detected
+                required_components = ['spacer', 'sticker']
+                return all(detected_counts.get(comp, 0) > 0 for comp in required_components)
+            
+            else:
+                # Default validation - any objects detected
+                return sum(detected_counts.values()) > 0
+                
+        except Exception as e:
+            self.logger.error(f"Error validating detection for customer {customer}: {e}")
+            return False
+
+    def get_component_display_name(self, component_name, customer):
+        """Get display-friendly name for component based on customer"""
+        try:
+            if customer == 'AXC':
+                # AXC component mapping
+                axc_mapping = {
+                    "rubber": "GASKET SPEAKER WALL D6310 E1",
+                    "triangle": "SPEAKER",
+                    "curved": "LIGHT GUIDE TOP CHASSIS", 
+                    "screw": "SCREW TX6 DOME M2x5 8.8",
+                    "black dome": "LENS FRESNEL NCL-10R",
+                    "black rectangle": "GASKET MIC BACK D6310 E1",
+                    "speaker": "SENSOR SEN66-SIN-T"
+                }
+                return axc_mapping.get(component_name, component_name.title())
+            
+            elif customer == 'LNK':
+                # LNK wire mapping
+                return f"{component_name} Wire"
+            
+            elif customer == 'LDL':
+                # LDL component mapping
+                return component_name.title()
+            
+            else:
+                return component_name.title()
+                
+        except Exception as e:
+            self.logger.error(f"Error getting display name for {component_name}: {e}")
+            return component_name.title()
 
     def combine_standard_detection_results_with_mapping(self, pcb_results, scan_results, project_config):
         """Combine standard detection results with serial mapping information"""

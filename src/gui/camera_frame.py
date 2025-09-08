@@ -1402,14 +1402,15 @@ class CameraFrame(ttk.Frame):
         except Exception as e:
             self.logger.error(f"Error handling dual serial scan error: {e}")
 
-# Update the show_dual_serial_result_popup method to remove header and summary sections
-
+    # Update the show_dual_serial_result_popup method to remove header and summary sections
     def show_dual_serial_result_popup(self, detection_results, image_path=None):
-        """Show dual serial inspection results - Combined single page view"""
+        """Show dual serial inspection results - Fixed PCB info display"""
         try:
+            # Get customer from detection results
+            customer = self._get_customer_from_detection_results(detection_results)
+            
             # Check if this is wire detection
             is_wire_detection = 'wire_validation_summary' in detection_results
-            customer = detection_results.get('customer', 'AXC')
             
             # Create the popup window
             popup = tk.Toplevel(self)
@@ -1518,15 +1519,22 @@ class CameraFrame(ttk.Frame):
                 tk.Label(status_frame, text=f"{pcb_name.upper()}: {pcb_status}", 
                         font=('Arial', 14, 'bold'), fg=pcb_color, bg=pcb_bg).pack(pady=8)
                 
-                # PCB Information
+                # ✅ FIXED: PCB Information with proper data extraction
                 pcb_info_frame = ttk.LabelFrame(frame, text="PCB Information", padding=10)
                 pcb_info_frame.pack(fill='x', pady=(0, 15))
                 
-                # PCB specific info
+                # ✅ Extract PCB info from multiple sources with proper fallbacks
+                pcb_serial = self._get_pcb_serial_number(pcb_info, pcb_result, pcb_name)
+                pcb_project = self._get_pcb_project_name(pcb_info, pcb_result, pcb_name)
+                pcb_customer = self._get_pcb_customer(pcb_info, pcb_result, customer)
+                detection_method = pcb_result.get('detection_method', 'N/A')
+                
+                # PCB specific info with extracted data
                 pcb_data = [
-                    ("Serial Number:", pcb_info.get('barcode', 'N/A')),
-                    ("Project:", pcb_info.get('project', 'N/A')),
-                    ("Detection Method:", pcb_result.get('detection_method', 'N/A')),
+                    ("Serial Number:", pcb_serial),
+                    ("Project:", pcb_project),
+                    ("Customer:", pcb_customer),
+                    ("Detection Method:", detection_method),
                     ("Objects Found:", str(pcb_result.get('total_objects', 0)))
                 ]
                 
@@ -1667,6 +1675,142 @@ class CameraFrame(ttk.Frame):
             import traceback
             self.logger.error(f"Full traceback: {traceback.format_exc()}")
             messagebox.showerror("Error", f"Error displaying results: {e}")
+
+    def _get_pcb_serial_number(self, pcb_info, pcb_result, pcb_name):
+        """Extract PCB serial number from multiple sources"""
+        try:
+            # Priority 1: Direct barcode from PCB mapping
+            serial = pcb_info.get('barcode')
+            if serial and serial != 'Unknown':
+                return serial
+            
+            # Priority 2: Serial barcode from PCB result
+            serial = pcb_result.get('serial_barcode')
+            if serial and serial != 'Unknown':
+                return serial
+            
+            # Priority 3: Barcode from PCB result
+            serial = pcb_result.get('barcode')
+            if serial and serial != 'Unknown':
+                return serial
+            
+            # Priority 4: Check if marked as NG
+            if pcb_result.get('marked_as_ng', False):
+                return "NG - Not Inspected"
+            
+            # Fallback
+            return "N/A"
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting PCB serial for {pcb_name}: {e}")
+            return "N/A"    
+
+    def _get_pcb_project_name(self, pcb_info, pcb_result, pcb_name):
+        """Extract PCB project name from multiple sources"""
+        try:
+            # Priority 1: Project from PCB mapping
+            project = pcb_info.get('project')
+            if project and project != 'Unknown':
+                return project
+            
+            # Priority 2: Project from PCB result
+            project = pcb_result.get('project')
+            if project and project != 'Unknown':
+                return project
+            
+            # Priority 3: Check if marked as NG
+            if pcb_result.get('marked_as_ng', False):
+                return "Not Inspected"
+            
+            # Fallback
+            return "N/A"
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting PCB project for {pcb_name}: {e}")
+            return "N/A"  
+
+    def _get_pcb_customer(self, pcb_info, pcb_result, default_customer):
+        """Extract PCB customer from multiple sources"""
+        try:
+            # Priority 1: Customer from PCB config
+            pcb_config = pcb_info.get('config', {})
+            customer = pcb_config.get('customer')
+            if customer:
+                return customer
+            
+            # Priority 2: Customer from PCB project config
+            project_config = pcb_result.get('project_config', {})
+            customer = project_config.get('customer')
+            if customer:
+                return customer
+            
+            # Priority 3: Default customer passed in
+            if default_customer and default_customer != 'Dual_Serial':
+                return default_customer
+            
+            # Priority 4: Infer from project name
+            project = pcb_result.get('project', '')
+            if 'LNK' in project.upper():
+                return 'LNK'
+            elif 'AXC' in project.upper():
+                return 'AXC'
+            elif 'LDL' in project.upper():
+                return 'LDL'
+            
+            # Fallback
+            return "N/A"
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting PCB customer: {e}")
+            return "N/A"         
+
+    def _get_customer_from_detection_results(self, detection_results):
+        """Extract customer name from detection results with proper fallback logic"""
+        try:
+            # Method 1: Direct customer field (highest priority)
+            customer = detection_results.get('customer')
+            if customer and customer != 'Dual_Serial':
+                return customer
+            
+            # Method 2: From project config (second priority) 
+            project_config = detection_results.get('project_config', {})
+            if project_config and project_config.get('customer'):
+                return project_config['customer']
+            
+            # Method 3: From PCB mapping (third priority)
+            pcb_mapping = detection_results.get('pcb_mapping', {})
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_info = pcb_mapping.get(pcb_name, {})
+                pcb_config = pcb_info.get('config', {})
+                if pcb_config and pcb_config.get('customer'):
+                    return pcb_config['customer']
+            
+            # Method 4: From individual PCB results (fourth priority)
+            pcb_results = detection_results.get('pcb_results', {})
+            for pcb_name in ['pcb1', 'pcb2']:
+                pcb_result = pcb_results.get(pcb_name, {})
+                pcb_project_config = pcb_result.get('project_config', {})
+                if pcb_project_config and pcb_project_config.get('customer'):
+                    return pcb_project_config['customer']
+            
+            # Method 5: Infer from detection method or project name
+            detection_method = detection_results.get('detection_method', '')
+            project = detection_results.get('project', '')
+            
+            if 'wire' in detection_method.lower() or 'lnk' in project.lower():
+                return 'LNK'
+            elif 'axc' in project.lower():
+                return 'AXC'
+            elif 'ldl' in project.lower():
+                return 'LDL'
+            
+            # Fallback: Default to AXC
+            self.logger.warning("Could not determine customer from detection results, defaulting to AXC")
+            return 'AXC'
+            
+        except Exception as e:
+            self.logger.error(f"Error extracting customer from detection results: {e}")
+            return 'AXC'  # Safe fallback   
 
     def _save_inspection_results(self, detection_results):
         """Save inspection results to file"""
